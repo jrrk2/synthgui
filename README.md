@@ -59,6 +59,13 @@ What it does today (stage one: every tool is a separate process):
   `--set-option key=value` (repeatable, empty to turn off) changes an option
   in the project file, and `--print-command <step>` prints a step's command
   with the options applied -- for scripted QoR sweeps.
+* **Command line only**: `synthcli` runs the same projects, steps, options and
+  built-in tools and links no graphics library (QtCore only), so it needs no
+  display: `build/synthcli --project p.json --run synth,pnr` prints each step's
+  output (`--quiet` leaves it in the logs) and exits 1 if one fails;
+  `--project` alone lists the steps; `--set-option`, `--print-command`,
+  `--work` and `--tool` are as in synthgui.  `cmake -DSYNTHGUI_GUI=OFF` builds
+  only synthcli, without Qt Widgets installed.
 
 Next stages (not done): OpenSTA as a step (`virtex7.lib` from Vivado's SDK
 for the arcs, nextpnr's `--sdf` for the delays); the LVS mismatches and
