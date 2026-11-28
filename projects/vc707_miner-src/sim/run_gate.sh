@@ -11,8 +11,8 @@
 #                 once-mapped netlist
 #
 # Cell models: ~/synthgui/xc7/cells_sim.v, except RAMB36E1, whose model there
-# is a timing-only stub with no memory behind it (it reads z); Vivado's
-# unisim RAMB36E1 + glbl are used instead (UNISIM_DIR).
+# was a timing-only stub with no memory behind it (it read z) when this was
+# written; Vivado's unisim RAMB36E1 + glbl are used instead (UNISIM_DIR).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); src=$here/..
 work=${1:-$here/work-gate}

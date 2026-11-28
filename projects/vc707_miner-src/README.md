@@ -40,8 +40,8 @@ LEDs: 0 mining, 1 found, 2 link up, 3 lanes busy, 4 PCS clocks locked,
   `+tx_stall` adds TX back-pressure.
 * `sim/run_gate.sh`: the same test on the verilator synthesis branch's mapped netlist of
   `miner_core`, in iverilog (about 3 min). `--rtl-lanes` keeps the hashing lanes in RTL
-  (about 1 min). It uses Vivado's unisim RAMB36E1, because the RAMB36E1 in `xc7/cells_sim.v` is a
-  timing-only stub that reads `z`.
+  (about 1 min). It uses Vivado's unisim RAMB36E1: it was written when the RAMB36E1 in `xc7/cells_sim.v`
+  was a timing-only stub that read `z` (it has a working model now).
 
 Both tests passed on 2026-11-01.
 

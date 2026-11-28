@@ -229,7 +229,11 @@ converters and stay Python.
 The Xilinx primitive models Verilator reads as cell stubs, and that the
 mapped Verilog simulates against, are `xc7/cells_sim.v` and
 `xc7/cells_xtra.v`: yosys's (ISC licence, kept in their headers), copied in
-so that the flow needs no yosys at all.
+so that the flow needs no yosys at all. yosys has only the ports and timing of
+RAMB18E1 and RAMB36E1; `cells_sim.v` adds their behaviour (INIT_xx contents,
+widths, write modes, output registers, SDP, cascade), and
+`xc7/cells_sim_test/run.sh` checks it under Verilator, against Vivado's own
+models when they are installed.
 | `prjxray-db` | segbits database (large) |
 | `OpenSTA` | `sta` |
 | `openFPGALoader` | programming |
