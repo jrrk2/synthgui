@@ -1,6 +1,6 @@
 // autotune -- choose nextpnr-himbaechel (xilinx) options for one design in a time budget, then place and route with them.
 //
-//   synthgui --tool autotune [--budget S] [--jobs N] [--dir D] [--margin F] [--dry-run] -- NEXTPNR ARGS...
+//   synthgui --tool autotune [--budget S] [--jobs N] [--threads T] [--dir D] [--margin F] [--dry-run] -- NEXTPNR ARGS...
 //
 // NEXTPNR ARGS is the place-and-route command as the project runs it ({nextpnr} --device ... --json ... -o fasm=...).
 // Most of what the series of nextpnr pull requests from openXC7/nextpnr#252 adds is off unless asked for, and which of
@@ -402,6 +402,7 @@ struct Probe {
     double score = 0;     // worst over the clocks of the estimated Fmax over its target (0: none)
     std::string fmax_text = {};
     double mean_tiles = -1;  // place-metrics: mean length of all timed connections (a congestion hint)
+    bool route = false;      // placed and routed, scored by the router's final timing report
 };
 
 // -o place-metrics's file: "clock X period P ns; worst setup slack S ns; estimated Fmax F MHz" per clock, and "all timed
@@ -476,11 +477,11 @@ void run_probes(std::vector<Probe>& probes, const Args& base, const std::string&
             Probe& pr = probes[next];
             Args a = base;
             a.insert(a.end(), pr.extra.begin(), pr.extra.end());
-            a.push_back("--no-route");
+            if (!pr.route) a.push_back("--no-route");
             a.push_back("--threads");
             a.push_back(std::to_string(threads));
             pr.log = dir + "/probe-" + pr.name + ".log";
-            if (metrics) {
+            if (metrics && !pr.route) {
                 a.push_back("-o");
                 a.push_back("place-metrics=" + dir + "/probe-" + pr.name + ".metrics");
             }
@@ -509,10 +510,10 @@ void run_probes(std::vector<Probe>& probes, const Args& base, const std::string&
                 pr.rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
                 pr.secs = secs_since(running[i].t0);
                 if (pr.rc == 0) {
-                    if (metrics) pr.score = score_metrics(dir + "/probe-" + pr.name + ".metrics", pr.fmax_text, pr.mean_tiles);
+                    if (metrics && !pr.route) pr.score = score_metrics(dir + "/probe-" + pr.name + ".metrics", pr.fmax_text, pr.mean_tiles);
                     if (pr.score <= 0) pr.score = score_log(pr.log, pr.fmax_text);
                 }
-                toolio::out("autotune:   %-24s %s in %.0f s%s%s\n", pr.name.c_str(), pr.rc == 0 ? "placed" : "failed",
+                toolio::out("autotune:   %-24s %s in %.0f s%s%s\n", pr.name.c_str(), pr.rc != 0 ? "failed" : pr.route ? "routed" : "placed",
                             pr.secs, pr.rc == 0 ? ", " : "", pr.fmax_text.c_str());
                 running.erase(running.begin() + i);
             } else if (Clock::now() >= deadline) {
@@ -541,7 +542,7 @@ void add_vopt(Args& a, const std::string& kv) { a.push_back("-o"); a.push_back(k
 
 int autotune_main(int argc, char** argv) {
     double budget = 300, margin = 0.02;
-    int jobs = 0;
+    int jobs = 0, threads_opt = 0;
     bool dry = false;
     std::string dir;
     Command cmd;
@@ -551,11 +552,12 @@ int autotune_main(int argc, char** argv) {
         if (a == "--") { i++; break; }
         if (a == "--budget" && i + 1 < argc) budget = atof(argv[++i]);
         else if (a == "--jobs" && i + 1 < argc) jobs = atoi(argv[++i]);
+        else if (a == "--threads" && i + 1 < argc) threads_opt = atoi(argv[++i]);
         else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
         else if (a == "--margin" && i + 1 < argc) margin = atof(argv[++i]);
         else if (a == "--dry-run") dry = true;
         else if (a == "-h" || a == "--help") {
-            toolio::out("usage: autotune [--budget S] [--jobs N] [--dir D] [--margin F] [--dry-run] -- NEXTPNR ARGS...\n");
+            toolio::out("usage: autotune [--budget S] [--jobs N] [--threads T] [--dir D] [--margin F] [--dry-run] -- NEXTPNR ARGS...\n");
             return 0;
         } else {
             toolio::err("autotune: unknown option %s (the nextpnr command goes after --)\n", a.c_str());
@@ -576,7 +578,7 @@ int autotune_main(int argc, char** argv) {
     mkdir(adir.c_str(), 0755);
     const unsigned ncpu = std::max(1u, std::thread::hardware_concurrency());
     if (jobs <= 0) jobs = (int)std::max(1u, std::min(4u, ncpu / 2));
-    const int threads = std::max(1, (int)ncpu / jobs);
+    const int threads = threads_opt > 0 ? threads_opt : std::max(1, (int)ncpu / jobs);  // per probe
     const auto t0 = Clock::now();
     const auto end_all = t0 + std::chrono::milliseconds((long)(budget * 1000));
     toolio::out("autotune: budget %.0f s, %d probes at a time with %d threads each, logs in %s\n", budget, jobs, threads, adir.c_str());
@@ -617,10 +619,14 @@ int autotune_main(int argc, char** argv) {
     // 3. wave 1: the placers
     std::vector<Probe> w1;
     if (!cmd.long_opts.count("--placer")) {
-        w1.push_back({"heap", {"--placer", "heap"}, "nextpnr's default placer"});
+        // the demos gate's weight: 60 over nextpnr's default 10 (the gate's setting for every design it does not tune)
+        if (cmd.long_opts.count("--placer-heap-timingweight"))
+            w1.push_back({"heap", {"--placer", "heap"}, "HeAP"});
+        else
+            w1.push_back({"heap", {"--placer", "heap", "--placer-heap-timingweight", "60"}, "HeAP, timing weight 60"});
         if (dense && !cmd.long_opts.count("--placer-heap-congestion-spread"))
             w1.push_back({"heap-spread", {"--placer", "heap", "--placer-heap-congestion-spread", "--placer-heap-beta", "0.7"},
-                          "dense design: congestion-driven spreading (heavyhash4 routes only so)"});
+                          "dense design: congestion-driven spreading, no timing weight (heavyhash4 routes only so)"});
         if (caps.placers.count("static")) {
             if (caps.has("static-legaliser") && caps.has("static-refine")) {
                 w1.push_back({"static-dp+sa", {"--placer", "static"}, "static placer, window legaliser, dp+sa refinement"});
@@ -670,6 +676,19 @@ int autotune_main(int argc, char** argv) {
             {"carry-di-const-bypass", "1", "0", carry_heavy && b1->name.rfind("static", 0) == 0,
              "constant carry DI on the bypass pin (does not route with HeAP on hnv)"},
         };
+        // A design that places in seconds is routed in each probe of this wave, so an option whose cost or gain only shows
+        // in the routing (ff-routethru on vc707-dsp: the same estimate, 746.83 MHz routed against 809.06) is judged by
+        // the router's Fmax; the reference is the best placer routed, and the join rule becomes one of the flips.
+        const bool routed = b1->secs < 0.05 * budget;
+        if (routed) {
+            Probe ref;
+            ref.name = "reference";
+            ref.extra = chosen;
+            ref.why = "the best placer, routed: what each flip is measured against";
+            ref.route = true;
+            w2.push_back(ref);
+            flips.push_back({"join-rule", "on", "off", true, "router2's join rule"});
+        }
         for (auto& fl : flips) {
             if (!fl.relevant || !caps.has(fl.opt) || user_sets(fl.opt)) continue;
             bool on = caps.vopt_default_on.count(fl.opt) && caps.vopt_default_on.at(fl.opt);
@@ -678,15 +697,20 @@ int autotune_main(int argc, char** argv) {
             p.extra = chosen;
             add_vopt(p.extra, p.name);
             p.why = fl.why;
+            p.route = routed;
             w2.push_back(p);
         }
         auto w2_deadline = end_all - std::chrono::milliseconds((long)(budget * 1000 * 0.02));
         if (!w2.empty() && Clock::now() + std::chrono::seconds((long)std::max(1.0, b1->secs)) < w2_deadline) {
-            toolio::out("autotune: wave 2, %zu options flipped on %s, until %.0f s\n", w2.size(), b1->name.c_str(),
-                        budget * 0.98);
+            toolio::out("autotune: wave 2, %zu runs on %s%s, until %.0f s\n", w2.size(), b1->name.c_str(),
+                        routed ? ", routed (it places in seconds)" : "", budget * 0.98);
             run_probes(w2, base, adir, jobs, threads, w2_deadline, caps.has("place-metrics"));
+            if (routed) {
+                base_score = w2[0].rc == 0 ? w2[0].score : 0;
+                if (base_score > 0) reasons.push_back("routed reference " + w2[0].fmax_text);
+            }
             for (auto& p : w2)
-                if (p.rc == 0 && p.score > base_score * (1 + margin)) {
+                if (p.name != "reference" && p.rc == 0 && base_score > 0 && p.score > base_score * (1 + margin)) {
                     add_vopt(chosen, p.name);
                     char b[64];
                     snprintf(b, sizeof b, " (+%.1f%%)", 100 * (p.score / base_score - 1));
@@ -705,7 +729,10 @@ int autotune_main(int argc, char** argv) {
     }
 
     // 5. the route-stage options, by rule
-    if (caps.has("join-rule") && !user_sets("join-rule")) {
+    bool join_measured = false;
+    for (auto& p : w2)
+        if (p.route && starts_with(p.name, "join-rule=") && p.rc == 0) join_measured = true;
+    if (caps.has("join-rule") && !user_sets("join-rule") && !join_measured) {
         add_vopt(chosen, "join-rule=on");
         reasons.push_back("join-rule=on: +0.15% to +4.6% Fmax on 8/8 stretch SoCs; it drops itself if the route stops converging");
     }
@@ -725,7 +752,7 @@ int autotune_main(int argc, char** argv) {
             for (auto& p : *wave) {
                 o << (first ? "\n" : ",\n") << "    {\"wave\": " << (wave == &w1 ? 1 : 2) << ", \"name\": " << json_str(p.name)
                   << ", \"options\": " << json_str(join(p.extra)) << ", \"rc\": " << p.rc << ", \"seconds\": " << p.secs
-                  << ", \"score\": " << p.score << ", \"mean_tiles\": " << p.mean_tiles << ", \"fmax\": " << json_str(p.fmax_text) << "}";
+                  << ", \"score\": " << p.score << ", \"routed\": " << (p.route ? "true" : "false") << ", \"mean_tiles\": " << p.mean_tiles << ", \"fmax\": " << json_str(p.fmax_text) << "}";
                 first = false;
             }
         o << "\n  ],\n  \"chosen\": " << json_str(join(chosen)) << ",\n  \"reasons\": [";
