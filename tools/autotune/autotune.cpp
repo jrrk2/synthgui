@@ -739,13 +739,26 @@ int autotune_main(int argc, char** argv) {
         } else if (!w2.empty())
             toolio::out("autotune: wave 2 skipped: %s took %.0f s to place, more than the budget left\n", b1->name.c_str(), b1->secs);
     } else {
-        toolio::out("autotune: no placement finished in the budget; options by rule only\n");
-        if (dense && caps.placers.count("static") && !cmd.long_opts.count("--placer")) {
-            chosen = {"--placer", "static"};
-            if (caps.has("static-legaliser")) add_vopt(chosen, "static-legaliser=window");
-            if (caps.has("static-refine")) add_vopt(chosen, "static-refine=dp+sa");
-            reasons.push_back("placer: static (dense design; HeAP + router2 did not converge on the dense Sonata builds)");
+        // Nothing scored: a setup still placing at the deadline may be taken, one that failed never (the static placer
+        // asserts on vc707-litex-romlinux, placer_static.cc:917, after two minutes). In order: on a dense design the
+        // static placer (HeAP + router2 did not converge on the dense Sonata builds), then HeAP with congestion
+        // spreading; otherwise HeAP.
+        toolio::out("autotune: no placement finished in the budget; the placer by rule, among the setups that did not fail\n");
+        std::vector<std::string> order;
+        if (dense) order = {"static-dp+sa", "static-dp", "heap-spread", "heap"};
+        else order = {"heap", "static-dp+sa"};
+        for (auto& name : order) {
+            const Probe* p = nullptr;
+            for (auto& q : w1)
+                if (q.name == name) p = &q;
+            if (!p || p->rc != -1) continue;  // not tried, or failed
+            chosen = p->extra;
+            reasons.push_back("placer: " + p->name + " (" + p->why + "), by rule: still placing at the deadline" +
+                              (dense ? " on a dense design" : ""));
+            break;
         }
+        for (auto& q : w1)
+            if (q.rc > 0) reasons.push_back(q.name + " failed (exit " + std::to_string(q.rc) + "; " + q.log + "): not taken");
     }
 
     // 5. the route-stage options, by rule
@@ -786,5 +799,11 @@ int autotune_main(int argc, char** argv) {
     Args final_cmd = cmd.argv;
     final_cmd.insert(final_cmd.end(), chosen.begin(), chosen.end());
     toolio::out("autotune: running %s\n", join(final_cmd).c_str());
-    return run_through(final_cmd);
+    int rc = run_through(final_cmd);
+    if (rc != 0 && !chosen.empty()) {
+        // never worse than not tuning: the command as it was given
+        toolio::out("autotune: the run with the chosen options failed (exit %d); running the command as given\n", rc);
+        rc = run_through(cmd.argv);
+    }
+    return rc;
 }
