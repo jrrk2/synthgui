@@ -131,7 +131,7 @@ struct Project {
         vars["sdf"] = work + "/" + top + ".sdf";
         vars["xdc"] = xdc;
         // the tools built into this program (tools/) are run in-process: a step's command names one as @name
-        for (const char* tool : {"fasm2frames", "bit2uf2", "sta_prep", "bram_fom", "pr_partial", "pr_block_json", "pin_cells", "at_gen", "at_decode"})
+        for (const char* tool : {"fasm2frames", "bit2uf2", "sta_prep", "bram_fom", "pr_partial", "pr_block_json", "pin_cells", "at_gen", "at_decode", "autotune"})
             if (!vars.contains(tool)) vars[tool] = QString("@") + tool;
         if (!vars.contains("frames2bit")) vars["frames2bit"] = repoRoot() + "/build-deps/prjxray/tools/xc7frames2bit";
         // commands run through bash: quote anything the shell would read (32'h... in a define)

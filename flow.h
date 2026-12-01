@@ -25,11 +25,12 @@ int pr_block_json_main(int argc, char** argv);
 int pin_cells_main(int argc, char** argv);
 int at_gen_main(int argc, char** argv);
 int at_decode_main(int argc, char** argv);
+int autotune_main(int argc, char** argv);
 
 // ---------------------------------------------------------------- built-in tools
 // The converters in tools/ run inside this process, in a worker thread, with their output going to the step's log. A step's
 // command names one as @name (the project variables {fasm2frames}, {bit2uf2}, {sta_prep}, {bram_fom}, {pr_partial},
-// {pr_block_json}, {pin_cells}, {at_gen}, {at_decode} expand to that) and
+// {pr_block_json}, {pin_cells}, {at_gen}, {at_decode}, {autotune} expand to that) and
 // may chain it with && to other commands; the commands around it are run by bash as before, and a command that names
 // none is passed to bash untouched.
 struct Piece {
@@ -152,6 +153,7 @@ inline int (*builtinTool(const QString& name))(int, char**) {
     if (name == "pin-cells") return pin_cells_main;
     if (name == "at-gen") return at_gen_main;
     if (name == "at-decode") return at_decode_main;
+    if (name == "autotune") return autotune_main;
     return nullptr;
 }
 
@@ -184,7 +186,7 @@ inline bool toolMain(const char* program, int argc, char** argv, int& rc) {
     char** targv = argv + 2;
     const int targc = argc - 2;
     if (auto fn = builtinTool(targv[0])) { rc = fn(targc, targv); return true; }
-    fprintf(stderr, "%s: no built-in tool '%s' (fasm2frames, bit2uf2, sta-prep, bram-fom, pr-partial, pr-block-json, pin-cells, at-gen, at-decode)\n",
+    fprintf(stderr, "%s: no built-in tool '%s' (fasm2frames, bit2uf2, sta-prep, bram-fom, pr-partial, pr-block-json, pin-cells, at-gen, at-decode, autotune)\n",
             program, targv[0]);
     rc = 2;
     return true;
