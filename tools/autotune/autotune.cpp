@@ -112,6 +112,10 @@ Proc spawn(const Args& argv, const std::string& log) {
     return p;
 }
 
+// an exit status as a shell gives it: the code, or 128 + the signal that ended it (an assertion's abort: 134). -1 is kept
+// for a run this tool stopped at a deadline, so a crash is never taken for a run that was only slow.
+int exit_code(int st) { return WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 255; }
+
 void stop(pid_t pid) {
     if (pid <= 0) return;
     kill(-pid, SIGTERM);
@@ -130,7 +134,7 @@ int run_wait(const Args& argv, const std::string& log, Clock::time_point deadlin
     while (true) {
         int st = 0;
         pid_t r = waitpid(p.pid, &st, WNOHANG);
-        if (r == p.pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (r == p.pid) return exit_code(st);
         if (Clock::now() >= deadline) { stop(p.pid); return -1; }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
@@ -160,7 +164,7 @@ int run_through(const Args& argv) {
     close(fds[0]);
     int st = 0;
     waitpid(pid, &st, 0);
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return exit_code(st);
 }
 
 // ------------------------------------------------------------------ the command
@@ -507,7 +511,7 @@ void run_probes(std::vector<Probe>& probes, const Args& base, const std::string&
             pid_t r = waitpid(running[i].p.pid, &st, WNOHANG);
             Probe& pr = probes[running[i].idx];
             if (r == running[i].p.pid) {
-                pr.rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                pr.rc = exit_code(st);
                 pr.secs = secs_since(running[i].t0);
                 if (pr.rc == 0) {
                     if (metrics && !pr.route) pr.score = score_metrics(dir + "/probe-" + pr.name + ".metrics", pr.fmax_text, pr.mean_tiles);
