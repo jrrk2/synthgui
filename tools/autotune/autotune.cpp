@@ -1,6 +1,6 @@
 // autotune -- choose nextpnr-himbaechel (xilinx) options for one design in a time budget, then place and route with them.
 //
-//   synthgui --tool autotune [--budget S] [--jobs N] [--threads T] [--dir D] [--margin F] [--dry-run] -- NEXTPNR ARGS...
+//   synthgui --tool autotune [--budget S] [--jobs N] [--cores C] [--dir D] [--margin F] [--dry-run] -- NEXTPNR ARGS...
 //
 // NEXTPNR ARGS is the place-and-route command as the project runs it ({nextpnr} --device ... --json ... -o fasm=...).
 // Most of what the series of nextpnr pull requests from openXC7/nextpnr#252 adds is off unless asked for, and which of
@@ -542,7 +542,7 @@ void add_vopt(Args& a, const std::string& kv) { a.push_back("-o"); a.push_back(k
 
 int autotune_main(int argc, char** argv) {
     double budget = 300, margin = 0.02;
-    int jobs = 0, threads_opt = 0;
+    int jobs = 0, cores_opt = 0;
     bool dry = false;
     std::string dir;
     Command cmd;
@@ -552,12 +552,12 @@ int autotune_main(int argc, char** argv) {
         if (a == "--") { i++; break; }
         if (a == "--budget" && i + 1 < argc) budget = atof(argv[++i]);
         else if (a == "--jobs" && i + 1 < argc) jobs = atoi(argv[++i]);
-        else if (a == "--threads" && i + 1 < argc) threads_opt = atoi(argv[++i]);
+        else if (a == "--cores" && i + 1 < argc) cores_opt = atoi(argv[++i]);
         else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
         else if (a == "--margin" && i + 1 < argc) margin = atof(argv[++i]);
         else if (a == "--dry-run") dry = true;
         else if (a == "-h" || a == "--help") {
-            toolio::out("usage: autotune [--budget S] [--jobs N] [--threads T] [--dir D] [--margin F] [--dry-run] -- NEXTPNR ARGS...\n");
+            toolio::out("usage: autotune [--budget S] [--jobs N] [--cores C] [--dir D] [--margin F] [--dry-run] -- NEXTPNR ARGS...\n");
             return 0;
         } else {
             toolio::err("autotune: unknown option %s (the nextpnr command goes after --)\n", a.c_str());
@@ -578,7 +578,8 @@ int autotune_main(int argc, char** argv) {
     mkdir(adir.c_str(), 0755);
     const unsigned ncpu = std::max(1u, std::thread::hardware_concurrency());
     if (jobs <= 0) jobs = (int)std::max(1u, std::min(4u, ncpu / 2));
-    const int threads = threads_opt > 0 ? threads_opt : std::max(1, (int)ncpu / jobs);  // per probe
+    const int cores = cores_opt > 0 ? cores_opt : (int)ncpu;   // shared by the probes that run at once
+    const int threads = std::max(1, cores / jobs);              // per probe, when jobs of them run
     const auto t0 = Clock::now();
     const auto end_all = t0 + std::chrono::milliseconds((long)(budget * 1000));
     toolio::out("autotune: budget %.0f s, %d probes at a time with %d threads each, logs in %s\n", budget, jobs, threads, adir.c_str());
@@ -632,9 +633,11 @@ int autotune_main(int argc, char** argv) {
                 w1.push_back({"static-dp+sa", {"--placer", "static"}, "static placer, window legaliser, dp+sa refinement"});
                 add_vopt(w1.back().extra, "static-legaliser=window");
                 add_vopt(w1.back().extra, "static-refine=dp+sa");
-                w1.push_back({"static-dp", {"--placer", "static"}, "static placer, window legaliser, dp refinement (fastest)"});
-                add_vopt(w1.back().extra, "static-legaliser=window");
-                add_vopt(w1.back().extra, "static-refine=dp");
+                if (dense) {  // the fast one, for a dense design where dp+sa may not finish in time
+                    w1.push_back({"static-dp", {"--placer", "static"}, "static placer, window legaliser, dp refinement (fastest)"});
+                    add_vopt(w1.back().extra, "static-legaliser=window");
+                    add_vopt(w1.back().extra, "static-refine=dp");
+                }
             } else
                 w1.push_back({"static", {"--placer", "static"}, "static placer"});
         }
@@ -648,12 +651,25 @@ int autotune_main(int argc, char** argv) {
     auto w1_hard = end_all - std::chrono::milliseconds((long)(budget * 1000 * 0.02));
     toolio::out("autotune: wave 1, %zu placer setups, until %.0f s (or %.0f s if none is quick)\n", w1.size(), budget * w1_share,
                 budget * 0.98);
-    run_probes(w1, base, adir, jobs, threads, w1_hard, caps.has("place-metrics"), w1_soft, [&] {
+    // the cores shared by the setups that run at once (two on a sparse design: each gets half)
+    const int w1_threads = std::max(1, cores / std::min(jobs, (int)w1.size()));
+    run_probes(w1, base, adir, jobs, w1_threads, w1_hard, caps.has("place-metrics"), w1_soft, [&] {
         for (auto& p : w1)
             if (p.rc == 0 && p.secs < 0.35 * budget) return false;
         return true;
     });
     const Probe* b1 = best(w1);
+    // HeAP not done in the budget says nothing against it on a sparse design (vc707-litex-linux, 4% of the LUTs: HeAP and
+    // its refinement take three minutes with 8 threads, and the only setup done in time, static dp, routed 101.57 MHz
+    // against HeAP's 127.91). On a dense one it is the sign the Sonata builds gave, so there the scores decide.
+    const Probe* heap_probe = nullptr;
+    for (auto& p : w1)
+        if (p.name == "heap") heap_probe = &p;
+    bool heap_kept = false;
+    if (!dense && heap_probe && heap_probe->rc != 0 && b1 != heap_probe) {
+        b1 = heap_probe;
+        heap_kept = true;
+    }
 
     // 4. wave 2: the options that act before routing, flipped one at a time on the best placer
     std::vector<Probe> w2;
@@ -662,7 +678,11 @@ int autotune_main(int argc, char** argv) {
     double base_score = 0;
     if (b1) {
         chosen = b1->extra;
-        reasons.push_back("placer: " + b1->name + " (" + b1->why + "), estimate " + b1->fmax_text);
+        if (heap_kept)
+            reasons.push_back("placer: heap (" + b1->why + "): not placed within the budget, which on a sparse design is no sign "
+                              "against it; kept");
+        else
+            reasons.push_back("placer: " + b1->name + " (" + b1->why + "), estimate " + b1->fmax_text);
         base_score = b1->score;
         struct Flip { std::string opt, on_val, off_val; bool relevant; std::string why; };
         std::vector<Flip> flips = {
