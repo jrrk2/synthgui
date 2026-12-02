@@ -532,6 +532,17 @@ void run_probes(std::vector<Probe>& probes, const Args& base, const std::string&
     }
 }
 
+// HeAP's main-loop iterations in a probe's log ("at iteration #N, type ALL: ..."): how far a probe stopped at the
+// deadline had got
+int heap_iterations(const std::string& log) {
+    std::istringstream in(read_text(log));
+    std::string line;
+    int n = 0;
+    while (std::getline(in, line))
+        if (line.find(", type ALL:") != std::string::npos) n++;
+    return n;
+}
+
 const Probe* best(const std::vector<Probe>& probes) {
     const Probe* b = nullptr;
     for (auto& p : probes)
@@ -666,13 +677,22 @@ int autotune_main(int argc, char** argv) {
     // HeAP not done in the budget says nothing against it on a sparse design (vc707-litex-linux, 4% of the LUTs: HeAP and
     // its refinement take three minutes with 8 threads, and the only setup done in time, static dp, routed 101.57 MHz
     // against HeAP's 127.91). On a dense one it is the sign the Sonata builds gave, so there the scores decide.
+    // It must have reached HeAP's main loop, though: litex-linux, rocket and cdc6000, kept so, had done 6 to 31
+    // iterations at the deadline. vc707-heavyhash4 (109k cells) had done none, its first legalisation still running;
+    // one iteration there takes about 130 s, and the default schedule ran 65 of them (8641 s, against 263 s with
+    // congestion spreading and beta 0.7, the demos gate's setting for it). A HeAP that failed is never kept.
     const Probe* heap_probe = nullptr;
     for (auto& p : w1)
         if (p.name == "heap") heap_probe = &p;
-    bool heap_kept = false;
-    if (!dense && heap_probe && heap_probe->rc != 0 && b1 != heap_probe) {
-        b1 = heap_probe;
-        heap_kept = true;
+    bool heap_kept = false, heap_stalled = false;
+    int heap_iters = 0;
+    if (!dense && heap_probe && heap_probe->rc == -1 && b1 != heap_probe) {
+        heap_iters = heap_iterations(heap_probe->log);
+        if (heap_iters > 0) {
+            b1 = heap_probe;
+            heap_kept = true;
+        } else
+            heap_stalled = true;
     }
 
     // 4. wave 2: the options that act before routing, flipped one at a time on the best placer
@@ -684,7 +704,7 @@ int autotune_main(int argc, char** argv) {
         chosen = b1->extra;
         if (heap_kept)
             reasons.push_back("placer: heap (" + b1->why + "): not placed within the budget, which on a sparse design is no sign "
-                              "against it; kept");
+                              "against it (" + std::to_string(heap_iters) + " HeAP iterations done); kept");
         else
             reasons.push_back("placer: " + b1->name + " (" + b1->why + "), estimate " + b1->fmax_text);
         base_score = b1->score;
@@ -748,8 +768,18 @@ int autotune_main(int argc, char** argv) {
         // static placer (HeAP + router2 did not converge on the dense Sonata builds), then HeAP with congestion
         // spreading; otherwise HeAP.
         toolio::out("autotune: no placement finished in the budget; the placer by rule, among the setups that did not fail\n");
+        if (heap_stalled && !cmd.long_opts.count("--placer-heap-congestion-spread") && !cmd.long_opts.count("--placer-heap-beta")) {
+            // HeAP did not get through one iteration: its default schedule would take hours (see heap_kept above)
+            chosen = {"--placer", "heap", "--placer-heap-congestion-spread", "--placer-heap-beta", "0.7"};
+            char b[256];
+            snprintf(b, sizeof b, "placer: heap with congestion spreading and beta 0.7, by rule: plain HeAP did not finish one "
+                     "iteration in %.0f s, so its default schedule would take hours (vc707-heavyhash4: 8641 s against 263 s)",
+                     heap_probe->secs);
+            reasons.push_back(b);
+        }
         std::vector<std::string> order;
-        if (dense) order = {"static-dp+sa", "static-dp", "heap-spread", "heap"};
+        if (!chosen.empty()) {}  // decided above
+        else if (dense) order = {"static-dp+sa", "static-dp", "heap-spread", "heap"};
         else order = {"heap", "static-dp+sa"};
         for (auto& name : order) {
             const Probe* p = nullptr;
