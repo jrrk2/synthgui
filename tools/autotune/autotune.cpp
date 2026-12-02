@@ -640,9 +640,17 @@ int autotune_main(int argc, char** argv) {
             w1.push_back({"heap", {"--placer", "heap"}, "HeAP"});
         else
             w1.push_back({"heap", {"--placer", "heap", "--placer-heap-timingweight", "60"}, "HeAP, timing weight 60"});
-        if (dense && !cmd.long_opts.count("--placer-heap-congestion-spread"))
-            w1.push_back({"heap-spread", {"--placer", "heap", "--placer-heap-congestion-spread", "--placer-heap-beta", "0.7"},
-                          "dense design: congestion-driven spreading, no timing weight (heavyhash4 routes only so)"});
+        // Spreading with nextpnr's beta: beta 0.7 cost vc707-litex-romlinux 13% (81.87 MHz against 94.65 with timing
+        // weight 60); it is for a HeAP that stalls (below), not for a dense design.
+        if (dense && !cmd.long_opts.count("--placer-heap-congestion-spread")) {
+            w1.push_back({"heap-spread", {"--placer", "heap", "--placer-heap-congestion-spread"},
+                          "dense design: congestion-driven spreading"});
+            if (!cmd.long_opts.count("--placer-heap-timingweight")) {
+                w1.back().extra.push_back("--placer-heap-timingweight");
+                w1.back().extra.push_back("60");
+                w1.back().why += ", timing weight 60";
+            }
+        }
         if (caps.placers.count("static")) {
             if (caps.has("static-legaliser") && caps.has("static-refine")) {
                 w1.push_back({"static-dp+sa", {"--placer", "static"}, "static placer, window legaliser, dp+sa refinement"});
