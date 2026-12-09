@@ -16,11 +16,12 @@ else()
 endif()
 # the converters the pipeline runs as `synthgui --tool NAME` (tools/): the bitstream path needs no Python
 set(SYNTHGUI_TOOLS tools/fasm2frames/fasm2frames.cpp tools/bit2uf2/bit2uf2.cpp tools/sta_prep/sta_prep.cpp tools/bram_fom/bram_fom.cpp
-    tools/pr_partial/pr_partial.cpp tools/pr_block_json/pr_block_json.cpp tools/pin_cells/pin_cells.cpp tools/at_gen/at_gen.cpp tools/at_decode/at_decode.cpp)
+    tools/pr_partial/pr_partial.cpp tools/pr_block_json/pr_block_json.cpp tools/pin_cells/pin_cells.cpp tools/at_gen/at_gen.cpp tools/at_decode/at_decode.cpp
+    tools/bram_init/bram_init.cpp)
 # the flow without the window (cli.cpp): QtCore only
 add_executable(synthcli cli.cpp ${SYNTHGUI_TOOLS})
 target_link_libraries(synthcli PRIVATE Qt6::Core)
-set(SYNTHGUI_VERSION "0.1.2" CACHE STRING "version shown in the app bundle")
+set(SYNTHGUI_VERSION "0.1.4" CACHE STRING "version shown in the app bundle")
 option(SYNTHGUI_BUNDLE "build synthgui.app (scripts/package-macos.sh) instead of the bare build/synthgui" OFF)
 # The logo (assets/OpenXC7Logo.jpg; assets/make-icons.py makes the files): the window icon is in every build, the app
 # bundle gets the .icns, synthgui.exe gets the .ico as a resource.
