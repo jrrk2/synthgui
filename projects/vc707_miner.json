@@ -54,7 +54,7 @@
   "verilator_root": "{prefix}/share/verilator",
   "xilinx_stubs": "{root}/xc7/cells_sim.v {root}/xc7/cells_xtra.v",
   "nextpnr": "{builds}/nextpnr/nextpnr-himbaechel",
-  "nextpnr_flags": "--placer-heap-beta 0.7 --placer-heap-congestion-spread -o replicate=off --router router2 --timing-allow-fail -o hold-fix",
+  "nextpnr_flags": "--placer-heap-congestion-spread --placer-heap-beta 0.7 -o replicate=off --router router2 -o hold-fix=8 --timing-allow-fail",
   "prjxray_db": "{deps}/prjxray-db",
   "lvs_equiv": "{builds}/fasm2netlist/lvs_equiv",
   "sta": "{prefix}/bin/sta",
@@ -117,7 +117,13 @@
     "synth.warn.UNOPTFLAT": "1",
     "synth.warn.TIMESCALEMOD": "1",
     "synth.warn.SPECIFYIGN": "1",
-    "synth.timing": "1"
+    "synth.timing": "1",
+    "pnr.cong_spread": "1",
+    "pnr.beta": "0.7",
+    "pnr.no_replicate": "1",
+    "pnr.router": "router2",
+    "pnr.hold_fix": "8",
+    "pnr.allow_fail": "1"
   },
   "bpi_bridge_dir": "~/synthgui-work/vc707_bpi_bridge"
 }
