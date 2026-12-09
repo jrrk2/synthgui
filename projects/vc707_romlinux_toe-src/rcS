@@ -1,0 +1,22 @@
+#!/bin/sh
+# Only bin/sh exists until --install has made the applet links, which wants
+# /proc (it finds busybox through /proc/self/exe); so these first ones name
+# busybox themselves
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+/bin/busybox --install -s
+mount -t tmpfs tmpfs /tmp
+hostname vc707
+ifconfig lo 127.0.0.1 up
+ifconfig eth0 192.168.1.50 netmask 255.255.255.0 up 2>/dev/null
+echo
+echo "Linux $(uname -r) on the VC707, booted from the BIOS ROM"
+echo
+
+# The TCP/UDP offload engine's iperf3 server.  Its streams run in logic;
+# "toeperf --soft" is the same server through Linux's sockets, for comparison.
+toeperf > /tmp/toeperf.log 2>&1 &
+echo "iperf3 server with TCP/UDP offload (toeperf; its log is /tmp/toeperf.log)."
+echo "From a PC:  iperf3 -c 192.168.1.50   and with  -R,  -P 4,  -u -b 0"
+echo
