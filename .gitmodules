@@ -20,7 +20,7 @@
 	path = deps/nextpnr
 	url = https://github.com/openXC7/nextpnr.git
 	ignore = dirty
-	branch = timing-cal
+	branch = synthgui-fom-feedback
 [submodule "deps/prjxray"]
 	path = deps/prjxray
 	url = https://github.com/openXC7/prjxray.git
