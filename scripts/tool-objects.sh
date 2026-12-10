@@ -122,6 +122,10 @@ make_object() {
     local extra=()
     # one partition: GCC 15's partitioner fails on a relocatable LTO link (lto-partition.cc:236)
     [ $lto = 1 ] && extra=(-flto=auto -flto-partition=one -flinker-output=nolto-rel)
+    # Windows: a COFF object holds at most 65279 sections, and a tool built with -ffunction-sections -fdata-sections
+    # (Verilator, with ABC) has more: ld crashed writing it (exit 116, heap corruption).  The big-object format has no
+    # such limit, and ld and objcopy read it like any other
+    case $(uname -s) in MINGW*|MSYS*) extra+=(-Wl,--oformat=pe-bigobj-x86-64) ;; esac
     (cd "$wd" && "${a[0]}" -r -nostdlib ${extra[@]+"${extra[@]}"} "${args[@]}" -o "$out/$name.raw.o")
     printf '%s\n' ${libs[@]+"${libs[@]}"} > "$out/$name.libs"
     objcopy --redefine-sym main="${name}_main" "$out/$name.raw.o" "$out/$name.ren.o"
