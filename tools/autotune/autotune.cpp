@@ -1,6 +1,7 @@
 // autotune -- choose nextpnr-himbaechel (xilinx) options for one design in a time budget, then place and route with them.
 //
-//   synthgui --tool autotune [--budget S] [--jobs N] [--cores C] [--dir D] [--margin F] [--dry-run] -- NEXTPNR ARGS...
+//   synthgui --tool autotune [--budget S] [--jobs N] [--cores C] [--dir D] [--margin F] [--rank fom|estimate] [--dry-run]
+//                            -- NEXTPNR ARGS...
 //
 // NEXTPNR ARGS is the place-and-route command as the project runs it ({nextpnr} --device ... --json ... -o fasm=...).
 // Most of what the series of nextpnr pull requests from openXC7/nextpnr#252 adds is off unless asked for, and which of
@@ -10,9 +11,9 @@
 //
 //   1. what the binary offers: its placers (--help) and its uarch options with their defaults (-o help);
 //   2. the design: cell counts, carry chains and fanout from the --json netlist, utilisation from a --pack-only run;
-//   3. wave 1, the placers: each candidate placed (--no-route) in parallel, scored by its post-placement estimate;
+//   3. wave 1, the placers: each candidate placed (--no-route) in parallel and ranked (RANKING below);
 //   4. wave 2, on the best placer: each option that acts before routing flipped from its default, one per run, kept
-//      if it beats the plain run by more than the margin (default 2%, the noise of one seed);
+//      if it ranks above the plain run (by the estimate, by more than the margin: default 2%, the noise of one seed);
 //   5. the route-stage options by rule (the router cannot be judged from a placement);
 //
 // then the command is run once more, whole, with the chosen options, and its output passed through. A probe that is
@@ -20,6 +21,17 @@
 // option the command already sets is left as it is. D (default: the directory of the --write file, else .) gets
 // autotune/ with every probe's log and autotune.json with the features, the probes and the choice. --dry-run stops
 // before the final run and prints the options.
+//
+// RANKING (--rank fom, the default, where the binary's -o place-metrics writes a "fom:" line): a placement is judged by
+// what predicts its routed result, in this order, each step deciding only when the difference is beyond its noise:
+//   1. congestion: the share of placed cells in tiles over RUDY demand 300 (differs by more than 0.1 point and 10%),
+//      then the RUDY overflow over 250 per cell (by more than 0.5 and 10%): the lower is better;
+//   2. path winding: the mean total turning of the worst paths (by more than 10%): the lower is better;
+//   3. the post-placement Fmax estimate, by more than the margin: the higher is better.
+// On the photoframe (legend64 sonata, xc7a50t) the estimate ranked the routed layouts backwards: its two best did not
+// route, and over the four that did its rank correlation with the routed Fmax was -0.4, against +0.8 for winding;
+// congestion separated the layouts router2 routed (0.04% or fewer cells over 300) from four of the five it did not
+// (0.17% or more).  --rank estimate ranks by the estimate alone, as before.
 //
 // POSIX only for now (posix_spawn, process groups); Windows would need CreateProcess and job objects.
 #include <algorithm>
@@ -407,7 +419,53 @@ struct Probe {
     std::string fmax_text = {};
     double mean_tiles = -1;  // place-metrics: mean length of all timed connections (a congestion hint)
     bool route = false;      // placed and routed, scored by the router's final timing report
+    // -o place-metrics's "fom:" line (place_fom.h): congestion and winding
+    bool fom = false;
+    double hot = 0, over250 = 0, turn = 0, revs = 0, cl_crit = 0;
 };
+
+// the "fom:" line: "fom: fmax F tort T revs R turn U over250 O hot H cl_all A cl_crit C"
+void read_fom(const std::string& path, Probe& pr) {
+    std::istringstream in(read_text(path));
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!starts_with(line, "fom:")) continue;
+        std::istringstream w(line.substr(4));
+        std::string k;
+        double v;
+        std::map<std::string, double> m;
+        while (w >> k >> v) m[k] = v;
+        if (!m.count("hot") || !m.count("over250") || !m.count("turn")) return;
+        pr.fom = true;
+        pr.hot = m["hot"], pr.over250 = m["over250"], pr.turn = m["turn"];
+        pr.revs = m.count("revs") ? m["revs"] : 0, pr.cl_crit = m.count("cl_crit") ? m["cl_crit"] : 0;
+    }
+}
+
+bool rank_by_fom = true;
+
+// a beyond b by more than both an absolute and a relative step (the noise of one seed)
+bool beyond(double a, double b, double abs_step, double rel_step) {
+    return a - b > std::max(abs_step, rel_step * std::min(std::fabs(a), std::fabs(b)));
+}
+
+// does a rank above b (RANKING)?  Probes without a "fom:" line, routed ones, and --rank estimate: by the score.
+bool ranks_above(const Probe& a, const Probe& b, double margin, std::string* why = nullptr) {
+    auto say = [&](const char* fmt, double x, double y) {
+        if (why) { char t[160]; snprintf(t, sizeof t, fmt, x, y); *why = t; }
+        return true;
+    };
+    if (rank_by_fom && a.fom && b.fom && !a.route && !b.route) {
+        if (beyond(b.hot, a.hot, 0.1, 0.1)) return say("less congested: %.2f%% of cells in hot tiles against %.2f%%", a.hot, b.hot);
+        if (beyond(a.hot, b.hot, 0.1, 0.1)) return false;
+        if (beyond(b.over250, a.over250, 0.5, 0.1)) return say("less congested: overflow %.2f per cell against %.2f", a.over250, b.over250);
+        if (beyond(a.over250, b.over250, 0.5, 0.1)) return false;
+        if (beyond(b.turn, a.turn, 0.0, 0.1)) return say("straighter critical paths: turning %.2f against %.2f", a.turn, b.turn);
+        if (beyond(a.turn, b.turn, 0.0, 0.1)) return false;
+    }
+    if (b.score <= 0) return a.score > 0 && say("scored: %.3f against %.3f", a.score, b.score);
+    return a.score > b.score * (1 + margin) && say("estimate %.3f against %.3f", a.score, b.score);
+}
 
 // -o place-metrics's file: "clock X period P ns; worst setup slack S ns; estimated Fmax F MHz" per clock, and "all timed
 // connections: N, T tiles (mean M)". Every placer gets the same analysis there, which its own log does not promise (the
@@ -514,7 +572,15 @@ void run_probes(std::vector<Probe>& probes, const Args& base, const std::string&
                 pr.rc = exit_code(st);
                 pr.secs = secs_since(running[i].t0);
                 if (pr.rc == 0) {
-                    if (metrics && !pr.route) pr.score = score_metrics(dir + "/probe-" + pr.name + ".metrics", pr.fmax_text, pr.mean_tiles);
+                    if (metrics && !pr.route) {
+                        pr.score = score_metrics(dir + "/probe-" + pr.name + ".metrics", pr.fmax_text, pr.mean_tiles);
+                        read_fom(dir + "/probe-" + pr.name + ".metrics", pr);
+                        if (pr.fom) {
+                            char b[128];
+                            snprintf(b, sizeof b, "; hot %.2f%%, over250 %.2f, turning %.2f", pr.hot, pr.over250, pr.turn);
+                            pr.fmax_text += b;
+                        }
+                    }
                     if (pr.score <= 0) pr.score = score_log(pr.log, pr.fmax_text);
                 }
                 toolio::out("autotune:   %-24s %s in %.0f s%s%s\n", pr.name.c_str(), pr.rc != 0 ? "failed" : pr.route ? "routed" : "placed",
@@ -543,10 +609,13 @@ int heap_iterations(const std::string& log) {
     return n;
 }
 
+// the best of the probes that finished: RANKING, with ties (no step decides) going to the higher estimate
 const Probe* best(const std::vector<Probe>& probes) {
     const Probe* b = nullptr;
-    for (auto& p : probes)
-        if (p.rc == 0 && p.score > 0 && (!b || p.score > b->score)) b = &p;
+    for (auto& p : probes) {
+        if (p.rc != 0 || p.score <= 0) continue;
+        if (!b || ranks_above(p, *b, 0.0) || (!ranks_above(*b, p, 0.0) && p.score > b->score)) b = &p;
+    }
     return b;
 }
 
@@ -571,8 +640,14 @@ int autotune_main(int argc, char** argv) {
         else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
         else if (a == "--margin" && i + 1 < argc) margin = atof(argv[++i]);
         else if (a == "--dry-run") dry = true;
+        else if (a == "--rank" && i + 1 < argc) {
+            std::string r = argv[++i];
+            if (r == "fom") rank_by_fom = true;
+            else if (r == "estimate") rank_by_fom = false;
+            else { toolio::out("autotune: --rank takes fom or estimate\n"); return 2; }
+        }
         else if (a == "-h" || a == "--help") {
-            toolio::out("usage: autotune [--budget S] [--jobs N] [--cores C] [--dir D] [--margin F] [--dry-run] -- NEXTPNR ARGS...\n");
+            toolio::out("usage: autotune [--budget S] [--jobs N] [--cores C] [--dir D] [--margin F] [--rank fom|estimate] [--dry-run] -- NEXTPNR ARGS...\n");
             return 0;
         } else {
             toolio::err("autotune: unknown option %s (the nextpnr command goes after --)\n", a.c_str());
@@ -715,6 +790,13 @@ int autotune_main(int argc, char** argv) {
                               "against it (" + std::to_string(heap_iters) + " HeAP iterations done); kept");
         else
             reasons.push_back("placer: " + b1->name + " (" + b1->why + "), estimate " + b1->fmax_text);
+        // when the ranking overrode the estimate, say which setup the estimate preferred and why it lost
+        if (!heap_kept)
+            for (auto& p : w1) {
+                std::string why;
+                if (&p != b1 && p.rc == 0 && p.score > b1->score && ranks_above(*b1, p, 0.0, &why))
+                    reasons.push_back("  over " + p.name + " (estimate " + p.fmax_text + "): " + why);
+            }
         base_score = b1->score;
         struct Flip { std::string opt, on_val, off_val; bool relevant; std::string why; };
         std::vector<Flip> flips = {
@@ -761,13 +843,18 @@ int autotune_main(int argc, char** argv) {
                 base_score = w2[0].rc == 0 ? w2[0].score : 0;
                 if (base_score > 0) reasons.push_back("routed reference " + w2[0].fmax_text);
             }
-            for (auto& p : w2)
-                if (p.name != "reference" && p.rc == 0 && base_score > 0 && p.score > base_score * (1 + margin)) {
+            // routed: against the routed reference, by the router's Fmax; placed only: against the best placer, by RANKING
+            Probe ref_scored;
+            if (routed) ref_scored = w2[0];
+            else ref_scored = *b1;
+            ref_scored.score = base_score;
+            for (auto& p : w2) {
+                std::string why;
+                if (p.name != "reference" && p.rc == 0 && base_score > 0 && ranks_above(p, ref_scored, margin, &why)) {
                     add_vopt(chosen, p.name);
-                    char b[64];
-                    snprintf(b, sizeof b, " (+%.1f%%)", 100 * (p.score / base_score - 1));
-                    reasons.push_back(p.name + ": " + p.why + b);
+                    reasons.push_back(p.name + ": " + p.why + " (" + why + ")");
                 }
+            }
         } else if (!w2.empty())
             toolio::out("autotune: wave 2 skipped: %s took %.0f s to place, more than the budget left\n", b1->name.c_str(), b1->secs);
     } else {
@@ -827,7 +914,11 @@ int autotune_main(int argc, char** argv) {
             for (auto& p : *wave) {
                 o << (first ? "\n" : ",\n") << "    {\"wave\": " << (wave == &w1 ? 1 : 2) << ", \"name\": " << json_str(p.name)
                   << ", \"options\": " << json_str(join(p.extra)) << ", \"rc\": " << p.rc << ", \"seconds\": " << p.secs
-                  << ", \"score\": " << p.score << ", \"routed\": " << (p.route ? "true" : "false") << ", \"mean_tiles\": " << p.mean_tiles << ", \"fmax\": " << json_str(p.fmax_text) << "}";
+                  << ", \"score\": " << p.score << ", \"routed\": " << (p.route ? "true" : "false") << ", \"mean_tiles\": " << p.mean_tiles << ", \"fmax\": " << json_str(p.fmax_text);
+                if (p.fom)
+                    o << ", \"hot\": " << p.hot << ", \"over250\": " << p.over250 << ", \"turn\": " << p.turn << ", \"revs\": " << p.revs
+                      << ", \"cl_crit\": " << p.cl_crit;
+                o << "}";
                 first = false;
             }
         o << "\n  ],\n  \"chosen\": " << json_str(join(chosen)) << ",\n  \"reasons\": [";
