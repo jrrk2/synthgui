@@ -42,13 +42,13 @@ OUT=$B/synthgui-$VER-windows-x64
 BD=build-deps
 
 ONE=0
-if [ "${SEPARATE_TOOLS:-0}" != 1 ] && ls $BD/toolobjs/*.o >/dev/null 2>&1; then ONE=1; fi
+if [ "${SEPARATE_TOOLS:-0}" != 1 ] && ls $BD/toolobjs/*.[oa] >/dev/null 2>&1; then ONE=1; fi
 toolobjs=
 [ $ONE = 1 ] && toolobjs=$PWD/$BD/toolobjs
 # given either way: the cache would keep a setting the command line no longer names
 cmake -S . -B $B/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSYNTHGUI_VERSION="$VER" -DSYNTHGUI_STATIC_TOOLS="$toolobjs" >/dev/null
 cmake --build $B/build --parallel "${JOBS:-$(nproc)}"
-echo "tools: $([ $ONE = 1 ] && echo "linked into synthgui.exe ($(ls $BD/toolobjs/*.o | xargs -n1 basename | tr '\n' ' '))" || echo "separate executables")"
+echo "tools: $([ $ONE = 1 ] && echo "linked into synthgui.exe ($(ls $BD/toolobjs/*.[oa] | xargs -n1 basename | tr '\n' ' '))" || echo "separate executables")"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/bin"
