@@ -25,6 +25,7 @@ int pr_block_json_main(int argc, char** argv);
 int pin_cells_main(int argc, char** argv);
 int at_gen_main(int argc, char** argv);
 int at_decode_main(int argc, char** argv);
+int bram_init_main(int argc, char** argv);
 int autotune_main(int argc, char** argv);
 
 // ---------------------------------------------------------------- built-in tools
@@ -153,6 +154,7 @@ inline int (*builtinTool(const QString& name))(int, char**) {
     if (name == "pin-cells") return pin_cells_main;
     if (name == "at-gen") return at_gen_main;
     if (name == "at-decode") return at_decode_main;
+    if (name == "bram-init") return bram_init_main;
     if (name == "autotune") return autotune_main;
     return nullptr;
 }
@@ -186,7 +188,7 @@ inline bool toolMain(const char* program, int argc, char** argv, int& rc) {
     char** targv = argv + 2;
     const int targc = argc - 2;
     if (auto fn = builtinTool(targv[0])) { rc = fn(targc, targv); return true; }
-    fprintf(stderr, "%s: no built-in tool '%s' (fasm2frames, bit2uf2, sta-prep, bram-fom, pr-partial, pr-block-json, pin-cells, at-gen, at-decode, autotune)\n",
+    fprintf(stderr, "%s: no built-in tool '%s' (fasm2frames, bit2uf2, sta-prep, bram-fom, bram-init, pr-partial, pr-block-json, pin-cells, at-gen, at-decode, autotune)\n",
             program, targv[0]);
     rc = 2;
     return true;
@@ -217,9 +219,16 @@ inline QSettings appSettings() {
     const QString file = qEnvironmentVariable("SYNTHGUI_SETTINGS");
     return file.isEmpty() ? QSettings() : QSettings(file, QSettings::IniFormat);
 }
-// Run all (and --run all) write non-volatile memory only when this is on; it is off until somebody turns it on
-inline bool writeNonVolatileOnRunAll() { return appSettings().value("uf2/writeOnRunAll", false).toBool(); }
-inline void setWriteNonVolatileOnRunAll(bool on) { appSettings().setValue("uf2/writeOnRunAll", on); }
+// Flow: which steps Run all (and --run all) calls, by step id, for every project. A step with no box ticked or cleared yet is
+// on, except a non-volatile one (a UF2 copied to the board's USB drive, which writes its flash): that one follows uf2/writeOnRunAll,
+// the setting this replaces, which is read but no longer written, and is off until somebody turns it on.
+inline bool runAllStep(const QString& id, bool nonvolatile) {
+    QSettings s = appSettings();
+    const QString k = "flow/runAll/" + id;
+    if (s.contains(k)) return s.value(k).toBool();
+    return nonvolatile ? s.value("uf2/writeOnRunAll", false).toBool() : true;
+}
+inline void setRunAllStep(const QString& id, bool on) { appSettings().setValue("flow/runAll/" + id, on); }
 
 // ---------------------------------------------------------------- runner
 // Runs steps one after another, stopping at the first that fails: each in the work directory, its output to <work>/<step>.log
@@ -239,12 +248,11 @@ public:
         }
     }
     bool busy() const { return m_proc || m_toolThread; }
-    // the steps of Run all: every step, except non-volatile ones unless Settings has them on (left gets the labels of those)
+    // the steps of Run all: those Settings > Flow ticks (left gets the labels of the others)
     static QList<Step> runAllSteps(const Project& p, QStringList* left = nullptr) {
-        const bool nv = writeNonVolatileOnRunAll();
         QList<Step> r;
         for (const Step& s : p.steps) {
-            if (s.nonvolatile && !nv) { if (left) *left << s.label; continue; }
+            if (!runAllStep(s.id, s.nonvolatile)) { if (left) *left << s.label; continue; }
             r << s;
         }
         return r;
@@ -257,7 +265,7 @@ public:
         for (const Step& s : p.steps)
             if (ids.contains(s.id) || (ids.contains("all") && all.contains(s))) steps << s;
         if (ids.contains("all") && !left.isEmpty())
-            fprintf(stderr, "%s: --run all leaves out %s (writes non-volatile memory; Settings turns it on, or name the step)\n",
+            fprintf(stderr, "%s: --run all leaves out %s (Settings > Flow ticks the tools it calls, or name the step)\n",
                     program, qPrintable(left.join(", ")));
         return steps;
     }

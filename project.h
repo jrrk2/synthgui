@@ -29,8 +29,19 @@ struct Step {
     bool nonvolatile = false;
     bool operator==(const Step& o) const { return id == o.id; }
 };
+// How a ROM (a memory the synthesis put in block RAMs, see the ROMs tab of the Block RAMs window) gets its contents after place
+// and route: the image to use in place of the file it was synthesized from, and optionally the command that builds that image
+// from source ({srcdir}, {work}, {root}... as in a step, plus {rom} and {image}).
+struct RomSetup {
+    QString image;    // overrides the $readmemh file; empty: the synthesized one
+    QString build;    // shell command, empty: none
+    QString dir;      // where the command runs; empty: the project's directory
+    QString output;   // what the command writes (becomes the image)
+    bool isEmpty() const { return image.isEmpty() && build.isEmpty() && dir.isEmpty() && output.isEmpty(); }
+};
 struct Project {
     QString path, dir, name, top, work, device, part, xdc;
+    QMap<QString, RomSetup> roms;  // by memory name
     QStringList sources, incdirs, defines, blackboxes;
     QMap<QString, QString> vars;  // every string field, for templates
     QList<Step> steps;
@@ -115,6 +126,12 @@ struct Project {
         for (auto it = options.begin(); it != options.end(); ++it) anyPnr |= it.key().startsWith("pnr.");
         if (!anyPnr) parseOptionArgs("pnr", o.value("nextpnr_flags").toString(), options);
         applyOptions();
+        const QJsonObject rs = o.value("roms").toObject();
+        for (auto it = rs.begin(); it != rs.end(); ++it) {
+            const QJsonObject r = it.value().toObject();
+            roms[it.key()] = RomSetup{r.value("image").toString(), r.value("build").toString(), r.value("dir").toString(),
+                                      r.value("output").toString()};
+        }
         const QJsonObject cap = o.value("capacity").toObject();
         for (auto it = cap.begin(); it != cap.end(); ++it) capacity[it.key()] = it.value().toInt();
         vars["root"] = repoRoot();
@@ -128,6 +145,7 @@ struct Project {
         vars["placement"] = work + "/" + top + "_placement.json";
         vars["bit"] = work + "/" + top + ".bit";
         vars["routed"] = work + "/" + top + "_routed.json";
+        vars["meminit"] = work + "/" + top + "_meminit.json";   // verilator --map-only-meminit: the ROMs the synthesis made
         vars["sdf"] = work + "/" + top + ".sdf";
         vars["xdc"] = xdc;
         // the tools built into this program (tools/) are run in-process: a step's command names one as @name
@@ -173,6 +191,29 @@ struct Project {
         for (auto it = options.begin(); it != options.end(); ++it) oo[it.key()] = it.value();
         o["options"] = oo;
         o["nextpnr_flags"] = optionArgs("pnr", options);  // for anything that reads the flags directly
+        QSaveFile out(path);
+        if (!out.open(QIODevice::WriteOnly)) { err = "cannot write " + path; return false; }
+        out.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
+        if (!out.commit()) { err = "cannot write " + path; return false; }
+        return true;
+    }
+    // Write the ROM setups back into the project file, leaving the rest of it as it is
+    bool saveRoms(QString& err) const {
+        QFile in(path);
+        if (!in.open(QIODevice::ReadOnly)) { err = "cannot read " + path; return false; }
+        QJsonObject o = QJsonDocument::fromJson(in.readAll()).object();
+        in.close();
+        QJsonObject rs;
+        for (auto it = roms.begin(); it != roms.end(); ++it) {
+            if (it.value().isEmpty()) continue;
+            QJsonObject r;
+            if (!it.value().image.isEmpty()) r["image"] = it.value().image;
+            if (!it.value().build.isEmpty()) r["build"] = it.value().build;
+            if (!it.value().dir.isEmpty()) r["dir"] = it.value().dir;
+            if (!it.value().output.isEmpty()) r["output"] = it.value().output;
+            rs[it.key()] = r;
+        }
+        if (rs.isEmpty()) o.remove("roms"); else o["roms"] = rs;
         QSaveFile out(path);
         if (!out.open(QIODevice::WriteOnly)) { err = "cannot write " + path; return false; }
         out.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
