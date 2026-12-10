@@ -82,6 +82,30 @@ verilator_link() {
     printf '%s\t%s\n' "$src/obj_opt" "$c"
 }
 
+# Windows: a definition marked dllexport (OpenSTA's Tcl entry points, Sta_Init) leaves "-export:NAME" in the object's
+# .drectve section, an instruction to synthgui.exe's link to export it; made local above, the link then fails with
+# "cannot export Sta_Init: symbol not found".  synthgui.exe exports nothing, so the -export: directives go and the
+# section's other directives stay.
+drop_exports() {
+    local o=$1 d=$1.drectve
+    case $(uname -s) in MINGW*|MSYS*) ;; *) return 0 ;; esac
+    objdump -h "$o" | grep -q '[[:space:]]\.drectve[[:space:]]' || return 0
+    objcopy --dump-section .drectve="$d" "$o"
+    local n
+    n=$(grep -a -o -- '-export:' "$d" | wc -l)
+    if [ "$n" -gt 0 ]; then
+        # -export:NAME, -export:"NAME" and either with ,data
+        sed -E 's/ ?-export:("[^"]*"|[^ ,"]+)(,data)?//g' "$d" > "$d.new"
+        if [ -n "$(tr -d ' \0' < "$d.new")" ]; then
+            objcopy --update-section .drectve="$d.new" "$o"
+        else
+            objcopy --remove-section .drectve "$o"
+        fi
+        say "$(basename "$o" .o): $n export directives removed"
+    fi
+    rm -f "$d" "$d.new"
+}
+
 # NAME WORKDIR COMMAND: steps 1-4 above
 make_object() {
     local name=$1 wd=$2 cmd=$3
@@ -149,6 +173,7 @@ make_object() {
     LC_ALL=C sort -u "$out/$name.weak.u" > "$out/$name.weak"
     rm -f "$out/$name.weak.u"
     objcopy --localize-symbols="$out/$name.localize" "$out/$name.ren.o" "$out/$name.o"
+    drop_exports "$out/$name.o"
     rm -f "$out/$name.raw.o" "$out/$name.ren.o"
     say "$name: $(du -h "$out/$name.o" | cut -f1), $(wc -l < "$out/$name.localize") definitions local, libraries: ${libs[*]:-none}"
 }
