@@ -79,233 +79,8 @@
 
 #include <QFontDatabase>
 #include <QInputDialog>
-#include "options.h"
-#include "tools/common/toolio.hpp"
+#include "flow.h"
 #include "tools/bram_init/bram_init.hpp"
-
-// tools/: the converters the pipeline steps run as `synthgui --tool NAME`
-int fasm2frames_main(int argc, char** argv);
-int bit2uf2_main(int argc, char** argv);
-int sta_prep_main(int argc, char** argv);
-int bram_fom_main(int argc, char** argv);
-int pr_partial_main(int argc, char** argv);
-int pr_block_json_main(int argc, char** argv);
-int pin_cells_main(int argc, char** argv);
-int at_gen_main(int argc, char** argv);
-int at_decode_main(int argc, char** argv);
-int bram_init_main(int argc, char** argv);
-
-// ---------------------------------------------------------------- project
-
-// A project file: what to build and how.  Command templates use {name}
-// placeholders for any of the string fields and for derived paths
-// ({work}, {json}, {edif}, {fasm}, {placement}, {bit}, {sources}, {incdirs},
-// {defines}, {blackboxes}).
-struct Step {
-    QString id, label, command;
-    // writes the board's non-volatile memory (a UF2 copied to its USB drive): Run all leaves it out unless Settings says
-    // otherwise. A project step says so with "nonvolatile": true; program_uf2 is one without having to.
-    bool nonvolatile = false;
-    bool operator==(const Step& o) const { return id == o.id; }
-};
-// How a ROM (a memory the synthesis put in block RAMs, see the ROMs tab of the Block RAMs window) gets its contents after place
-// and route: the image to use in place of the file it was synthesized from, and optionally the command that builds that image
-// from source ({srcdir}, {work}, {root}... as in a step, plus {rom} and {image}).
-struct RomSetup {
-    QString image;    // overrides the $readmemh file; empty: the synthesized one
-    QString build;    // shell command, empty: none
-    QString dir;      // where the command runs; empty: the project's directory
-    QString output;   // what the command writes (becomes the image)
-    bool isEmpty() const { return image.isEmpty() && build.isEmpty() && dir.isEmpty() && output.isEmpty(); }
-};
-struct Project {
-    QString path, dir, name, top, work, device, part, xdc;
-    QMap<QString, RomSetup> roms;  // by memory name
-    QStringList sources, incdirs, defines, blackboxes;
-    QMap<QString, QString> vars;  // every string field, for templates
-    QList<Step> steps;
-    QMap<QString, int> capacity;  // device resources for utilisation
-    QMap<QString, QString> options;  // the tool options that are on (options.h), and each stage's extra flags
-
-    QString abs(const QString& p) const { return QDir::isAbsolutePath(p) ? p : QDir(dir).filePath(p); }
-    // {root} is the checkout, {deps} the submodules, {prefix} where scripts/build-deps.sh installs; both sit
-    // next to build/ like sta/ and projects/
-    // --work DIR: the work directory of whichever project is loaded, in place of its own (used by scripts/ci-flow.sh)
-    static inline QString workOverride;
-    // Inside synthgui.app (Contents/MacOS/synthgui) the same tree lives in Contents/Resources.
-    static QString repoRoot() {
-        const QString app = QCoreApplication::applicationDirPath();
-        if (app.endsWith("/Contents/MacOS")) return QDir(app + "/../Resources").absolutePath();
-        QDir d(app);
-#ifdef Q_OS_WIN
-        // multi-config generators (Visual Studio) put the exe in build/Release
-        static const QStringList configs{"Release", "Debug", "RelWithDebInfo", "MinSizeRel"};
-        if (configs.contains(d.dirName(), Qt::CaseInsensitive)) d.cdUp();
-#endif
-        return QDir(d.absolutePath() + "/..").absolutePath();
-    }
-    // Inside synthgui.app the tools sit in Contents/Resources/build-deps (scripts/bundle-tools.py): steps run with
-    // them first on PATH.
-    static bool bundled() { return QCoreApplication::applicationDirPath().endsWith("/Contents/MacOS"); }
-    static QProcessEnvironment bundledEnvironment() {
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        const QString b = repoRoot() + "/build-deps";
-        env.insert("PATH", b + "/prefix/bin:" + env.value("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"));
-        env.insert("TCL_LIBRARY", b + "/prefix/lib/tcl8.6");
-        return env;
-    }
-    static QString expandHome(QString s) {
-        if (s.startsWith("~/")) s = QDir::homePath() + s.mid(1);
-        s.replace("{root}", repoRoot());
-        s.replace("{deps}", repoRoot() + "/deps");
-        s.replace("{prefix}", repoRoot() + "/build-deps/prefix");
-        s.replace("{builds}", repoRoot() + "/build-deps");
-        return s;
-    }
-    bool load(const QString& file, QString& err) {
-        QFile f(file);
-        if (!f.open(QIODevice::ReadOnly)) { err = "cannot open " + file; return false; }
-        QJsonParseError pe;
-        const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &pe);
-        if (doc.isNull()) { err = pe.errorString(); return false; }
-        const QJsonObject o = doc.object();
-        path = QFileInfo(file).absoluteFilePath();
-        dir = QFileInfo(file).absolutePath();
-        for (auto it = o.begin(); it != o.end(); ++it)
-            if (it.value().isString()) vars[it.key()] = expandHome(it.value().toString());
-        if (!workOverride.isEmpty()) vars["work"] = workOverride;
-        name = vars.value("name", QFileInfo(file).baseName());
-        top = vars.value("top");
-        work = abs(vars.value("work", "build"));
-        device = vars.value("device");
-        part = vars.value("part");
-        xdc = vars.contains("xdc") ? abs(vars.value("xdc")) : QString();
-        auto list = [&](const char* k) {
-            QStringList l;
-            for (const auto& v : o.value(k).toArray()) l << expandHome(v.toString());
-            return l;
-        };
-        for (const QString& s : list("sources")) sources << abs(s);
-        for (const QString& s : list("incdirs")) incdirs << abs(s);
-        defines = list("defines");
-        blackboxes = list("blackboxes");
-        for (const auto& v : o.value("steps").toArray()) {
-            const QJsonObject s = v.toObject();
-            Step st{s.value("id").toString(), s.value("label").toString(), s.value("command").toString()};
-            st.nonvolatile = s.value("nonvolatile").toBool(st.id == "program_uf2");
-            // the Synthesis panel's options go at the end of the synthesis command
-            if (st.id == "synth" && !st.command.contains("{synth_options}")) st.command += " {synth_options}";
-            steps << st;
-        }
-        // Options: the panels' own record, or (a project from before them) the
-        // nextpnr flags read back into options, what is not one kept as typed
-        const QJsonObject oo = o.value("options").toObject();
-        for (auto it = oo.begin(); it != oo.end(); ++it) options[it.key()] = it.value().toString();
-        bool anyPnr = false;
-        for (auto it = options.begin(); it != options.end(); ++it) anyPnr |= it.key().startsWith("pnr.");
-        if (!anyPnr) parseOptionArgs("pnr", o.value("nextpnr_flags").toString(), options);
-        applyOptions();
-        const QJsonObject rs = o.value("roms").toObject();
-        for (auto it = rs.begin(); it != rs.end(); ++it) {
-            const QJsonObject r = it.value().toObject();
-            roms[it.key()] = RomSetup{r.value("image").toString(), r.value("build").toString(), r.value("dir").toString(),
-                                      r.value("output").toString()};
-        }
-        const QJsonObject cap = o.value("capacity").toObject();
-        for (auto it = cap.begin(); it != cap.end(); ++it) capacity[it.key()] = it.value().toInt();
-        vars["root"] = repoRoot();
-        vars["deps"] = repoRoot() + "/deps";
-        vars["prefix"] = repoRoot() + "/build-deps/prefix";
-        vars["builds"] = repoRoot() + "/build-deps";
-        vars["work"] = work;
-        vars["json"] = work + "/" + top + ".json";
-        vars["edif"] = work + "/" + top + ".edf";
-        vars["fasm"] = work + "/" + top + ".fasm";
-        vars["placement"] = work + "/" + top + "_placement.json";
-        vars["bit"] = work + "/" + top + ".bit";
-        vars["routed"] = work + "/" + top + "_routed.json";
-        vars["meminit"] = work + "/" + top + "_meminit.json";   // verilator --map-only-meminit: the ROMs the synthesis made
-        vars["sdf"] = work + "/" + top + ".sdf";
-        vars["xdc"] = xdc;
-        // the tools built into this program (tools/) are run in-process: a step's command names one as @name
-        for (const char* tool : {"fasm2frames", "bit2uf2", "sta_prep", "bram_fom", "pr_partial", "pr_block_json", "pin_cells", "at_gen", "at_decode"})
-            if (!vars.contains(tool)) vars[tool] = QString("@") + tool;
-        if (!vars.contains("frames2bit")) vars["frames2bit"] = repoRoot() + "/build-deps/prjxray/tools/xc7frames2bit";
-        // commands run through bash: quote anything the shell would read (32'h... in a define)
-        auto q = [](const QString& w) {
-            static const QRegularExpression plain("^[A-Za-z0-9_./+=:,@%-]+$");
-            if (plain.match(w).hasMatch()) return w;
-            QString e = w;
-            return "'" + e.replace("'", "'\\''") + "'";
-        };
-        QStringList src, inc, def, bb;
-        for (const QString& f : sources) src << q(f);
-        vars["sources"] = src.join(' ');
-        for (const QString& i : incdirs) inc << q("-I" + i);
-        for (const QString& d : defines) def << q("+define+" + d);
-        for (const QString& b : blackboxes) bb << "--struct-only-blackbox " + b;
-        vars["incdirs"] = inc.join(' ');
-        vars["defines"] = def.join(' ');
-        vars["blackboxes"] = bb.join(' ');
-        return true;
-    }
-    void applyOptions() {
-        vars["synth_options"] = expandHome(optionArgs("synth", options));
-        // timing analysis reads the XDC; a project without one is timed at the plain period, if given
-        if (xdc.isEmpty()) vars["synth_options"].remove("--map-only-sdc {xdc} ");
-        vars["nextpnr_flags"] = expandHome(optionArgs("pnr", options));
-        // the figure of merit prices routes with the placer's delay matrix: the
-        // file when the Delay model names one, else nextpnr's fallback formula
-        const QString dm = options.value("pnr.delay_matrix");
-        const bool dm_is_a_file = !dm.isEmpty() && dm != "build" && dm != "off";
-        vars["delay_matrix_file"] = dm_is_a_file ? expandHome(dm) : "formula";
-    }
-    // Write the options back into the project file, leaving the rest of it as it is
-    bool saveOptions(QString& err) const {
-        QFile in(path);
-        if (!in.open(QIODevice::ReadOnly)) { err = "cannot read " + path; return false; }
-        QJsonObject o = QJsonDocument::fromJson(in.readAll()).object();
-        in.close();
-        QJsonObject oo;
-        for (auto it = options.begin(); it != options.end(); ++it) oo[it.key()] = it.value();
-        o["options"] = oo;
-        o["nextpnr_flags"] = optionArgs("pnr", options);  // for anything that reads the flags directly
-        QSaveFile out(path);
-        if (!out.open(QIODevice::WriteOnly)) { err = "cannot write " + path; return false; }
-        out.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
-        if (!out.commit()) { err = "cannot write " + path; return false; }
-        return true;
-    }
-    // Write the ROM setups back into the project file, leaving the rest of it as it is
-    bool saveRoms(QString& err) const {
-        QFile in(path);
-        if (!in.open(QIODevice::ReadOnly)) { err = "cannot read " + path; return false; }
-        QJsonObject o = QJsonDocument::fromJson(in.readAll()).object();
-        in.close();
-        QJsonObject rs;
-        for (auto it = roms.begin(); it != roms.end(); ++it) {
-            if (it.value().isEmpty()) continue;
-            QJsonObject r;
-            if (!it.value().image.isEmpty()) r["image"] = it.value().image;
-            if (!it.value().build.isEmpty()) r["build"] = it.value().build;
-            if (!it.value().dir.isEmpty()) r["dir"] = it.value().dir;
-            if (!it.value().output.isEmpty()) r["output"] = it.value().output;
-            rs[it.key()] = r;
-        }
-        if (rs.isEmpty()) o.remove("roms"); else o["roms"] = rs;
-        QSaveFile out(path);
-        if (!out.open(QIODevice::WriteOnly)) { err = "cannot write " + path; return false; }
-        out.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
-        if (!out.commit()) { err = "cannot write " + path; return false; }
-        return true;
-    }
-    QString expand(QString t) const {
-        for (int pass = 0; pass < 3; ++pass)  // templates may refer to each other
-            for (auto it = vars.begin(); it != vars.end(); ++it) t.replace("{" + it.key() + "}", it.value());
-        return t;
-    }
-    QString logPath(const QString& stepId) const { return work + "/" + stepId + ".log"; }
-};
 
 // ---------------------------------------------------------------- editor
 
@@ -916,175 +691,8 @@ private:
     QPlainTextEdit* m_line = nullptr;
 };
 
-// ---------------------------------------------------------------- built-in tools
-// The converters in tools/ run inside this process, in a worker thread, with their output going to the step's log. A step's
-// command names one as @name (the project variables {fasm2frames}, {bit2uf2}, {sta_prep}, {bram_fom}, {pr_partial},
-// {pr_block_json}, {pin_cells}, {at_gen}, {at_decode} expand to that) and
-// may chain it with && to other commands; the commands around it are run by bash as before, and a command that names
-// none is passed to bash untouched.
-namespace {
-
-struct Piece {
-    bool builtin;
-    QString text;
-    bool direct = false;  // run by this program without a shell (directPieces)
-};
-
-// the command's parts between && outside quotes and parentheses
-QStringList andSegments(const QString& cmd) {
-    QStringList segs;
-    QString cur;
-    QChar q;
-    int depth = 0;
-    bool backtick = false;
-    const int n = cmd.size();
-    for (int i = 0; i < n; i++) {
-        const QChar c = cmd[i];
-        if (q == '\'') { cur += c; if (c == '\'') q = QChar(); continue; }
-        if (q == '"') {
-            cur += c;
-            if (c == '\\' && i + 1 < n) cur += cmd[++i];
-            else if (c == '"') q = QChar();
-            continue;
-        }
-        if (c == '\\' && i + 1 < n) { cur += c; cur += cmd[++i]; continue; }
-        if (c == '\'' || c == '"') { q = c; cur += c; continue; }
-        if (c == '`') backtick = !backtick;
-        if (c == '(') depth++;
-        if (c == ')' && depth > 0) depth--;
-        if (c == '&' && i + 1 < n && cmd[i + 1] == '&' && depth == 0 && !backtick) { segs << cur; cur.clear(); i++; continue; }
-        cur += c;
-    }
-    segs << cur;
-    return segs;
-}
-
-bool isBuiltin(const QString& s) { return s.size() > 1 && s[0] == '@' && s[1].isLetter(); }
-
-// consecutive ordinary commands stay together so `cd x && prog` still works
-QList<Piece> splitPieces(const QString& cmd) {
-    const QStringList segs = andSegments(cmd);
-    bool any = false;
-    for (const QString& s : segs) any |= isBuiltin(s.trimmed());
-    if (!any) return {{false, cmd}};
-    QList<Piece> out;
-    QStringList shell;
-    auto flush = [&] { if (!shell.isEmpty()) { out.append({false, shell.join(" && ")}); shell.clear(); } };
-    for (const QString& s : segs) {
-        const QString t = s.trimmed();
-        if (isBuiltin(t)) { flush(); out.append({true, t}); }
-        else shell << t;
-    }
-    flush();
-    return out;
-}
-
-// words the way a shell reads them (quotes and backslashes; no expansion)
-QStringList shellWords(const QString& s) {
-    QStringList out;
-    QString cur;
-    bool have = false;
-    QChar q;
-    for (int i = 0; i < s.size(); i++) {
-        const QChar c = s[i];
-        if (q == '\'') { if (c == '\'') q = QChar(); else cur += c; }
-        else if (q == '"') {
-            if (c == '"') q = QChar();
-            else if (c == '\\' && i + 1 < s.size() && QString("\"\\$`").contains(s[i + 1])) cur += s[++i];
-            else cur += c;
-        }
-        else if (c == '\'' || c == '"') { q = c; have = true; }
-        else if (c == '\\' && i + 1 < s.size()) { cur += s[++i]; have = true; }
-        else if (c.isSpace()) { if (have || !cur.isEmpty()) { out << cur; cur.clear(); have = false; } }
-        else { cur += c; have = true; }
-    }
-    if (have || !cur.isEmpty()) out << cur;
-    return out;
-}
-
-// words, quotes and VAR=value only: nothing a shell would expand, redirect or pipe
-bool plainSegment(const QString& s) {
-    QChar q;
-    for (int i = 0; i < s.size(); i++) {
-        const QChar c = s[i];
-        if (q == '\'') { if (c == '\'') q = QChar(); continue; }
-        if (c == '\\' && i + 1 < s.size()) { i++; continue; }
-        if (q == '"') {
-            if (c == '"') q = QChar();
-            else if (c == '$' || c == '`') return false;
-            continue;
-        }
-        if (c == '\'' || c == '"') { q = c; continue; }
-        if (QString("|;<>&`$()*?[]~#!").contains(c)) return false;
-    }
-    return q.isNull();
-}
-
-// The step as pieces this program runs itself, one per && part (MainWindow::runDirect), or nothing when some part needs a
-// shell.  The project commands use no more than this, so on Windows the flow needs no bash.
-QList<Piece> directPieces(const QString& cmd) {
-    QList<Piece> out;
-    for (const QString& s : andSegments(cmd)) {
-        const QString t = s.trimmed();
-        if (isBuiltin(t)) out.append({true, t});
-        else if (!t.isEmpty() && plainSegment(t)) out.append({false, t, true});
-        else return {};
-    }
-    return out;
-}
-
-// run a built-in tool by name; its output goes to the calling thread's toolio sink
-int runBuiltinTool(const QString& name, const QStringList& args) {
-    int (*fn)(int, char**) = nullptr;
-    if (name == "fasm2frames") fn = fasm2frames_main;
-    else if (name == "bit2uf2") fn = bit2uf2_main;
-    else if (name == "sta-prep") fn = sta_prep_main;
-    else if (name == "bram-fom") fn = bram_fom_main;
-    else if (name == "pr-partial") fn = pr_partial_main;
-    else if (name == "pr-block-json") fn = pr_block_json_main;
-    else if (name == "pin-cells") fn = pin_cells_main;
-    else if (name == "at-gen") fn = at_gen_main;
-    else if (name == "at-decode") fn = at_decode_main;
-    else if (name == "bram-init") fn = bram_init_main;
-    if (!fn) {
-        toolio::err("synthgui: no built-in tool '%s'\n", name.toLocal8Bit().constData());
-        return 127;
-    }
-    std::vector<QByteArray> store{name.toLocal8Bit()};
-    for (const QString& a : args) store.push_back(a.toLocal8Bit());
-    std::vector<char*> argv;
-    for (auto& s : store) argv.push_back(s.data());
-    argv.push_back(nullptr);
-    try {
-        return fn((int)store.size(), argv.data());
-    } catch (const toolio::Exit& e) {
-        return e.code;
-    } catch (const std::exception& e) {
-        toolio::err("synthgui: %s: %s\n", name.toLocal8Bit().constData(), e.what());
-        return 1;
-    }
-}
-
-}  // namespace
-
 // ---------------------------------------------------------------- settings
-// Per user, not per project. SYNTHGUI_SETTINGS=file.ini keeps them in that file instead (for scripts and tests).
 namespace {
-
-QSettings appSettings() {
-    const QString file = qEnvironmentVariable("SYNTHGUI_SETTINGS");
-    return file.isEmpty() ? QSettings() : QSettings(file, QSettings::IniFormat);
-}
-// Flow: which steps Run all (and --run all) calls, by step id, for every project. A step with no box ticked or cleared yet is
-// on, except a non-volatile one (a UF2 copied to the board's USB drive, which writes its flash): that one follows uf2/writeOnRunAll,
-// the setting this replaces, which is read but no longer written, and is off until somebody turns it on.
-bool runAllStep(const QString& id, bool nonvolatile) {
-    QSettings s = appSettings();
-    const QString k = "flow/runAll/" + id;
-    if (s.contains(k)) return s.value(k).toBool();
-    return nonvolatile ? s.value("uf2/writeOnRunAll", false).toBool() : true;
-}
-void setRunAllStep(const QString& id, bool on) { appSettings().setValue("flow/runAll/" + id, on); }
 
 class SettingsDialog final : public QDialog {
 public:
@@ -1840,13 +1448,11 @@ private:
 
 class MainWindow final : public QMainWindow {
 public:
-    ~MainWindow() override {
-        if (m_toolThread) {            // a built-in tool is still running: let it finish
-            m_toolThread->wait();
-            delete m_toolThread;
-        }
-    }
-    explicit MainWindow(Project p) : m_p(std::move(p)) {
+    explicit MainWindow(Project p) : m_p(std::move(p)), m_run(m_p) {
+        m_run.onStart = [this](const Step& s, const QString& cmd) { stepStarted(s, cmd); };
+        m_run.onOutput = [this](const QByteArray& b) { showOutput(b); };
+        m_run.onStepDone = [this](const Step& s, int code, double secs) { stepDone(s, code, secs); };
+        m_run.onDone = [this](bool ok) { runDone(ok); };
         setWindowTitle("synthgui - " + m_p.name);
         resize(1500, 950);
         QDir().mkpath(m_p.work);
@@ -1987,12 +1593,12 @@ public:
         tb->addSeparator();
         tb->addAction("Run all", this, [this] {
             QStringList left;
-            const QList<Step> steps = runAllSteps(&left);
+            const QList<Step> steps = FlowRunner::runAllSteps(m_p, &left);
             if (!left.isEmpty())
                 statusBar()->showMessage("Run all leaves out " + left.join(", ") + " (Settings... > Flow ticks the tools it calls)", 12000);
             runSteps(steps);
         });
-        tb->addAction("Stop", this, [this] { stop(); });
+        tb->addAction("Stop", this, [this] { m_run.stop(); });
         tb->addAction("Reload results", this, [this] { refreshAll(); });
         tb->addSeparator();
         tb->addAction("New project...", this, [this] {
@@ -2060,27 +1666,10 @@ protected:
     }
 
 public:
-    // the steps of Run all: those Settings > Flow ticks (left gets the labels of the others)
-    QList<Step> runAllSteps(QStringList* left = nullptr) const {
-        QList<Step> r;
-        for (const Step& s : m_p.steps) {
-            if (!runAllStep(s.id, s.nonvolatile)) { if (left) *left << s.label; continue; }
-            r << s;
-        }
-        return r;
-    }
     // batch: run these steps (ids, or "all"), then call done(ok)
     void runThen(const QStringList& ids, std::function<void(bool)> done) {
-        QList<Step> steps;
-        QStringList left;
-        const QList<Step> all = runAllSteps(&left);
-        for (const Step& s : m_p.steps)
-            if (ids.contains(s.id) || (ids.contains("all") && all.contains(s))) steps << s;
-        if (ids.contains("all") && !left.isEmpty())
-            fprintf(stderr, "synthgui: --run all leaves out %s (Settings > Flow ticks the tools it calls, or name the step)\n",
-                    qPrintable(left.join(", ")));
         m_done = std::move(done);
-        runSteps(steps);
+        runSteps(FlowRunner::namedSteps(m_p, ids, "synthgui"));
     }
     // select a step's page in the Log tab
     void showLog(const QString& stepId) {
@@ -2195,209 +1784,32 @@ private:
 
     // ---- running the flow
     void runSteps(QList<Step> steps) {
-        if (m_proc || m_toolThread) return;
+        if (m_run.busy()) return;
         if (!confirmUnsaved(dirtyEditors(), "building")) return;
-        m_queue = steps;
-        next();
+        m_run.run(steps);
     }
-    void next() {
-        if (m_queue.isEmpty()) {
-            refreshAll();
-            if (m_done) { auto d = m_done; m_done = nullptr; d(true); }
-            return;
-        }
-        const Step s = m_queue.takeFirst();
-        m_cur = s;
-        const QString cmd = m_p.expand(s.command);
+    void stepStarted(const Step& s, const QString& cmd) {
         m_curLog = m_logs.value(s.id);
         m_curLog->clear();
         showLog(s.id);
         m_results->setCurrentWidget(m_logPanel);
         m_curLog->appendPlainText("$ " + cmd + "\n");
-        m_logFile.setFileName(m_p.logPath(s.id));
-        m_logFile.open(QIODevice::WriteOnly | QIODevice::Truncate);
         setStepState(s.id, " " + s.label + ": running ", "#b07000");
-        m_t0 = QDateTime::currentMSecsSinceEpoch();
-        m_pieces = splitPieces(cmd);
-#ifdef Q_OS_WIN
-        // without a shell when the command allows it: then the flow needs no bash (and no MSYS) at all
-        m_cwd = m_p.work;
-        if (const QList<Piece> d = directPieces(cmd); !d.isEmpty()) m_pieces = d;
-#endif
-        runPiece();
     }
-    void appendLog(const QByteArray& b) {
-        m_logFile.write(b);
-        m_logFile.flush();  // the file is read while the step runs (batch mode, tail -f)
+    void showOutput(const QByteArray& b) {
         m_curLog->moveCursor(QTextCursor::End);
         m_curLog->insertPlainText(QString::fromLocal8Bit(b));
         m_curLog->moveCursor(QTextCursor::End);
     }
-    // the next piece of the step's command: a built-in tool in this process, or commands for bash
-    void runPiece() {
-        if (m_pieces.isEmpty()) { finishStep(0); return; }
-        const Piece p = m_pieces.takeFirst();
-        if (p.builtin) runBuiltin(p.text);
-        else if (p.direct) runDirect(p.text);
-        else runShell(p.text);
-    }
-    void pieceDone(int code) {
-        if (code || m_pieces.isEmpty()) finishStep(code);
-        else runPiece();
-    }
-    void runShell(const QString& cmd) {
-        m_proc = new QProcess(this);
-        m_proc->setProcessChannelMode(QProcess::MergedChannels);
-        m_proc->setWorkingDirectory(m_p.work);
-        connect(m_proc, &QProcess::readyRead, this, [this] { appendLog(m_proc->readAll()); });
-        connect(m_proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [this](int code, QProcess::ExitStatus) {
-            m_proc->deleteLater();
-            m_proc = nullptr;
-            pieceDone(code);
-        });
-        m_proc->setProcessEnvironment(toolEnvironment());
-        m_proc->start(bashPath(), {"-c", cmd});
-    }
-    static QProcessEnvironment toolEnvironment() {
-        QProcessEnvironment env = Project::bundled() ? Project::bundledEnvironment() : QProcessEnvironment::systemEnvironment();
-#ifdef Q_OS_WIN
-        // The tools are MINGW64 programs (scripts/build-deps.sh).  scripts/package-windows.sh puts their DLLs beside them;
-        // run from the checkout they come from MSYS2 (MSYS2_ROOT if not C:/msys64).
-        const QString mingw = QDir::toNativeSeparators(env.value("MSYS2_ROOT", "C:/msys64") + "/mingw64/bin");
-        if (QFileInfo::exists(mingw)) env.insert("PATH", mingw + ";" + env.value("PATH"));
-#endif
-        return env;
-    }
-    // one && part of a step (directPieces): VAR=value prefixes, then cd, mkdir [-p], cp or sync done here, or a program
-    // started without a shell, in the directory the step has cd'd to
-    void runDirect(const QString& text) {
-        QStringList w = shellWords(text);
-        QProcessEnvironment env = toolEnvironment();
-        static const QRegularExpression assign("^[A-Za-z_][A-Za-z0-9_]*=");
-        while (!w.isEmpty() && assign.match(w[0]).hasMatch()) {
-            const int eq = w[0].indexOf('=');
-            env.insert(w[0].left(eq), w[0].mid(eq + 1));
-            w.removeFirst();
-        }
-        auto path = [this](const QString& p) { return QDir(m_cwd).absoluteFilePath(p); };
-        auto fail = [this](const QString& msg) { appendLog((msg + "\n").toLocal8Bit()); pieceDone(1); };
-        if (w.isEmpty()) { pieceDone(0); return; }
-        const QString prog = w.takeFirst();
-        if (prog == "cd") {
-            const QString d = path(w.value(0, QDir::homePath()));
-            if (!QFileInfo(d).isDir()) return fail("cd: " + d + ": no such directory");
-            m_cwd = d;
-            pieceDone(0);
-            return;
-        }
-        if (prog == "mkdir") {
-            for (const QString& a : w)
-                if (a != "-p" && !QDir().mkpath(path(a))) return fail("mkdir: cannot create " + path(a));
-            pieceDone(0);
-            return;
-        }
-        if (prog == "cp") {
-            if (w.size() < 2) return fail("cp: missing operand");
-            const QString dst = path(w.takeLast());
-            for (const QString& s : w) {
-                const QString to = QFileInfo(dst).isDir() ? QDir(dst).filePath(QFileInfo(s).fileName()) : dst;
-                QFile::remove(to);
-                if (!QFile::copy(path(s), to)) return fail("cp: cannot copy " + path(s) + " to " + to);
-            }
-            pieceDone(0);
-            return;
-        }
-        if (prog == "sync" || prog == "true") { pieceDone(0); return; }
-        // a path as the step wrote it (CreateProcess adds .exe), or a name looked up on the tools' PATH
-        QString exe = prog.contains('/') || prog.contains('\\') ? path(prog)
-                    : QStandardPaths::findExecutable(prog, env.value("PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts));
-        if (exe.isEmpty()) return fail(prog + ": command not found");
-        m_proc = new QProcess(this);
-        m_proc->setProcessChannelMode(QProcess::MergedChannels);
-        m_proc->setWorkingDirectory(m_cwd);
-        m_proc->setProcessEnvironment(env);
-        connect(m_proc, &QProcess::readyRead, this, [this] { appendLog(m_proc->readAll()); });
-        connect(m_proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [this](int code, QProcess::ExitStatus) {
-            m_proc->deleteLater();
-            m_proc = nullptr;
-            pieceDone(code);
-        });
-        connect(m_proc, &QProcess::errorOccurred, this, [this, exe](QProcess::ProcessError e) {
-            if (e != QProcess::FailedToStart) return;  // anything else ends in finished()
-            m_proc->deleteLater();
-            m_proc = nullptr;
-            appendLog((exe + ": cannot run\n").toLocal8Bit());
-            pieceDone(127);
-        });
-        m_proc->start(exe, w);
-    }
-    static QString bashPath() {
-#ifdef Q_OS_WIN
-        // bash from Git for Windows or MSYS2; System32\bash.exe is the WSL launcher, which sees other paths
-        for (const QString& dir : qEnvironmentVariable("PATH").split(';', Qt::SkipEmptyParts)) {
-            const QString exe = QDir(dir).filePath("bash.exe");
-            if (QFileInfo(exe).isExecutable() && !QDir::cleanPath(dir).endsWith("/System32", Qt::CaseInsensitive))
-                return exe;
-        }
-        // Git for Windows puts only git.exe on the PATH (Git\cmd); bash is in Git\bin
-        const QString git = QStandardPaths::findExecutable("git");
-        if (!git.isEmpty()) {
-            const QString exe = QFileInfo(git).dir().filePath("../bin/bash.exe");
-            if (QFileInfo::exists(exe)) return QDir::cleanPath(exe);
-        }
-        return "bash";
-#else
-        return "/bin/bash";
-#endif
-    }
-    // a worker thread runs the tool; what it prints is posted to this thread, in order, ahead of its result
-    void runBuiltin(const QString& text) {
-        const QStringList words = shellWords(text);
-        const QString name = words.value(0).mid(1).replace('_', '-');
-        const QStringList args = words.mid(1);
-        struct LogSink : toolio::Sink {
-            MainWindow* w;
-            void write(bool, const char* d, size_t n) override {
-                const QByteArray b(d, (qsizetype)n);
-                MainWindow* win = w;
-                QMetaObject::invokeMethod(win, [win, b] { win->appendLog(b); }, Qt::QueuedConnection);
-            }
-        };
-        m_toolThread = QThread::create([this, name, args] {
-            LogSink sink;
-            sink.w = this;
-            toolio::sink = &sink;
-            const int code = runBuiltinTool(name, args);
-            toolio::sink = nullptr;
-            QMetaObject::invokeMethod(this, [this, code] {
-                m_toolThread->wait();
-                delete m_toolThread;
-                m_toolThread = nullptr;
-                pieceDone(code);
-            }, Qt::QueuedConnection);
-        });
-        m_toolThread->start();
-    }
-    void finishStep(int code) {
-        m_logFile.close();
-        const double secs = (QDateTime::currentMSecsSinceEpoch() - m_t0) / 1000.0;
-        setStepState(m_cur.id, QString(" %1: %2 (%3 s) ").arg(m_cur.label, code ? "FAILED" : "ok").arg(secs, 0, 'f', 0),
+    void stepDone(const Step& s, int code, double secs) {
+        setStepState(s.id, QString(" %1: %2 (%3 s) ").arg(s.label, code ? "FAILED" : "ok").arg(secs, 0, 'f', 0),
                      code ? "#c02020" : "#208020");
-        QFile st(m_p.work + "/" + m_cur.id + ".status");
-        if (st.open(QIODevice::WriteOnly)) st.write(QString("%1 %2\n").arg(code).arg(secs, 0, 'f', 0).toUtf8());
         refreshAll();
-        if (code) {
-            m_queue.clear();
-            m_results->setCurrentWidget(m_problems);
-            if (m_done) { auto d = m_done; m_done = nullptr; d(false); }
-            return;
-        }
-        next();
     }
-    void stop() {
-        m_queue.clear();
-        m_pieces.clear();                      // a built-in tool in a worker thread is let finish; nothing follows it
-        if (m_proc) m_proc->kill();
+    void runDone(bool ok) {
+        if (ok) refreshAll();
+        else m_results->setCurrentWidget(m_problems);
+        if (m_done) { auto d = m_done; m_done = nullptr; d(ok); }
     }
 
     // ---- results from the tools' output
@@ -2770,36 +2182,14 @@ private:
     QMap<QString, QLabel*> m_stepStatus;
     QMap<QString, QAction*> m_stepAction;
     QTabWidget* m_side = nullptr;
-    QList<Step> m_queue;
-    Step m_cur;
-    QProcess* m_proc = nullptr;
-    QThread* m_toolThread = nullptr;
-    QList<Piece> m_pieces;
-    QString m_cwd;  // where a step's `cd` has gone (runDirect)
-    QFile m_logFile;
-    qint64 m_t0 = 0;
     std::function<void(bool)> m_done;
+    FlowRunner m_run;
 };
 
 int main(int argc, char** argv) {
     // tools built in (tools/): run before any GUI exists, so they are quick and work headless
-    if (argc >= 3 && !strcmp(argv[1], "--tool")) {
-        const char* tool = argv[2];
-        char** targv = argv + 2;
-        int targc = argc - 2;
-        if (!strcmp(tool, "fasm2frames")) return fasm2frames_main(targc, targv);
-        if (!strcmp(tool, "bit2uf2")) return bit2uf2_main(targc, targv);
-        if (!strcmp(tool, "sta-prep")) return sta_prep_main(targc, targv);
-        if (!strcmp(tool, "bram-fom")) return bram_fom_main(targc, targv);
-        if (!strcmp(tool, "pr-partial")) return pr_partial_main(targc, targv);
-        if (!strcmp(tool, "pr-block-json")) return pr_block_json_main(targc, targv);
-        if (!strcmp(tool, "pin-cells")) return pin_cells_main(targc, targv);
-        if (!strcmp(tool, "at-gen")) return at_gen_main(targc, targv);
-        if (!strcmp(tool, "at-decode")) return at_decode_main(targc, targv);
-        if (!strcmp(tool, "bram-init")) return bram_init_main(targc, targv);
-        fprintf(stderr, "synthgui: no built-in tool '%s' (fasm2frames, bit2uf2, sta-prep, bram-fom, bram-init, pr-partial, pr-block-json, pin-cells, at-gen, at-decode)\n", tool);
-        return 2;
-    }
+    int toolRc = 0;
+    if (toolMain("synthgui", argc, argv, toolRc)) return toolRc;
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationDomain("kimmitt.uk");     // settings: uk.kimmitt.synthgui on macOS
     QCoreApplication::setApplicationName("synthgui");
@@ -2897,21 +2287,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (cl.isSet("set-option")) {
-        for (const QString& kv : cl.values("set-option")) {
-            const QString k = kv.section('=', 0, 0), v = kv.section('=', 1);
-            if (v.isEmpty()) p.options.remove(k);
-            else p.options[k] = v;
-        }
-        p.applyOptions();
-        if (!p.saveOptions(err)) { fprintf(stderr, "%s\n", qPrintable(err)); return 2; }
+        if (!setOptions(p, cl.values("set-option"), err)) { fprintf(stderr, "%s\n", qPrintable(err)); return 2; }
         if (!cl.isSet("print-command") && !cl.isSet("run") && !cl.isSet("screenshot")) return 0;
     }
-    if (cl.isSet("print-command")) {
-        for (const Step& s : p.steps)
-            if (s.id == cl.value("print-command")) { printf("%s\n", qPrintable(p.expand(s.command))); return 0; }
-        fprintf(stderr, "no step %s\n", qPrintable(cl.value("print-command")));
-        return 2;
-    }
+    if (cl.isSet("print-command")) return printCommand(p, cl.value("print-command"));
     MainWindow w(p);
     auto shoot = [&] {
         w.view(cl.value("view"));
