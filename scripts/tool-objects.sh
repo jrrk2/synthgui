@@ -32,17 +32,30 @@ out=$bd/toolobjs
 mkdir -p "$out"
 say() { printf '== %s\n' "$*"; }
 
+# The command that runs the linker, from a build command as Ninja on Windows writes it: the whole command inside
+# C:\Windows\system32\cmd.exe /C "cd . && COMMAND && cd ." (any path, any case), and of the pieces joined by &&
+# the one with -o.  Elsewhere the command is returned as it is.
+unwrap_cmd() {
+    local c=$1 p best=
+    shopt -s nocasematch
+    if [[ $c =~ cmd(\.exe)?\ +/c\ +\"(.*)\"[[:space:]]*$ ]]; then c=${BASH_REMATCH[2]}; fi
+    shopt -u nocasematch
+    while :; do
+        p=${c%% && *}
+        case " $p " in *" -o "*) best=$p; break ;; esac
+        [ "$p" = "$c" ] && break
+        c=${c#* && }
+    done
+    printf '%s' "${best:-$c}"
+}
+
 # the link command of TARGET in the CMake build DIR, as "WORKDIR<TAB>COMMAND"
 cmake_link() {
     local dir=$1 target=$2 f
     if [ -f "$dir/build.ninja" ]; then
         local c
         c=$(ninja -C "$dir" -t commands "$target" | tail -1)
-        # Ninja on Windows wraps it: cmd.exe /C "cd . && COMMAND && cd ."
-        c=${c#cmd.exe /C \"}
-        c=${c#cd . && }
-        c=${c%\"}
-        c=${c% && cd .}
+        c=$(unwrap_cmd "$c")
         printf '%s\t%s\n' "$dir" "$c"
         return
     fi
@@ -69,6 +82,9 @@ make_object() {
     local -a a args=() libs=()
     local lto=0 skip=0 x
     read -ra a <<< "$cmd"
+    # the compiler as a Windows path (C:\msys64\mingw64\bin\c++.exe): bash runs it by its MSYS path
+    a[0]=${a[0]//\"/}
+    case ${a[0]} in *\\*|?:*) command -v cygpath > /dev/null && a[0]=$(cygpath -u "${a[0]}") ;; esac
     for x in "${a[@]:1}"; do
         x=${x//\"/}
         if [ $skip = 1 ]; then skip=0; continue; fi
