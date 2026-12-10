@@ -82,6 +82,7 @@
 #include "options.h"
 #include "tools/common/toolio.hpp"
 #include "tools/bram_init/bram_init.hpp"
+#include "tools/embedded/embedded.hpp"
 
 // tools/: the converters the pipeline steps run as `synthgui --tool NAME`
 int fasm2frames_main(int argc, char** argv);
@@ -2219,11 +2220,15 @@ private:
         setStepState(s.id, " " + s.label + ": running ", "#b07000");
         m_t0 = QDateTime::currentMSecsSinceEpoch();
         m_pieces = splitPieces(cmd);
-#ifdef Q_OS_WIN
-        // without a shell when the command allows it: then the flow needs no bash (and no MSYS) at all
-        m_cwd = m_p.work;
-        if (const QList<Piece> d = directPieces(cmd); !d.isEmpty()) m_pieces = d;
+        // without a shell when the command allows it: then the flow needs no bash (and no MSYS) at all. Elsewhere too when
+        // the third-party tools are linked in (tools/embedded/): a shell would look for their separate executables
+#ifndef Q_OS_WIN
+        if (!embedded::tools().empty())
 #endif
+        {
+            m_cwd = m_p.work;
+            if (const QList<Piece> d = directPieces(cmd); !d.isEmpty()) m_pieces = d;
+        }
         runPiece();
     }
     void appendLog(const QByteArray& b) {
@@ -2311,6 +2316,18 @@ private:
         // a path as the step wrote it (CreateProcess adds .exe), or a name looked up on the tools' PATH
         QString exe = prog.contains('/') || prog.contains('\\') ? path(prog)
                     : QStandardPaths::findExecutable(prog, env.value("PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts));
+        // a third-party tool linked into this program (tools/embedded/): this program with --tool, in a process of
+        // its own as the separate executable would be, so the package has one executable to sign
+        if (const embedded::Tool* t = embedded::forProgram(prog.toStdString())) {
+            appendLog(QString("(%1: the copy linked into synthgui)\n").arg(t->program).toLocal8Bit());
+            exe = QCoreApplication::applicationFilePath();
+            w.prepend(QString::fromUtf8(t->program));
+            w.prepend("--tool");
+            // OpenSTA: tcl86.dll looks for Tcl's script library beside itself, which is now synthgui's directory
+            const QString tcl = Project::repoRoot() + "/build-deps/prefix/lib/tcl8.6";
+            if (!strcmp(t->program, "sta") && !env.contains("TCL_LIBRARY") && QFileInfo::exists(tcl + "/init.tcl"))
+                env.insert("TCL_LIBRARY", QDir::toNativeSeparators(tcl));
+        }
         if (exe.isEmpty()) return fail(prog + ": command not found");
         m_proc = new QProcess(this);
         m_proc->setProcessChannelMode(QProcess::MergedChannels);
@@ -2787,6 +2804,8 @@ int main(int argc, char** argv) {
         const char* tool = argv[2];
         char** targv = argv + 2;
         int targc = argc - 2;
+        // a third-party tool linked in (tools/embedded/): the flow starts it so, as a process of its own
+        if (const embedded::Tool* t = embedded::forProgram(tool)) return t->main(targc, targv);
         if (!strcmp(tool, "fasm2frames")) return fasm2frames_main(targc, targv);
         if (!strcmp(tool, "bit2uf2")) return bit2uf2_main(targc, targv);
         if (!strcmp(tool, "sta-prep")) return sta_prep_main(targc, targv);
@@ -2797,7 +2816,9 @@ int main(int argc, char** argv) {
         if (!strcmp(tool, "at-gen")) return at_gen_main(targc, targv);
         if (!strcmp(tool, "at-decode")) return at_decode_main(targc, targv);
         if (!strcmp(tool, "bram-init")) return bram_init_main(targc, targv);
-        fprintf(stderr, "synthgui: no built-in tool '%s' (fasm2frames, bit2uf2, sta-prep, bram-fom, bram-init, pr-partial, pr-block-json, pin-cells, at-gen, at-decode)\n", tool);
+        std::string linked;
+        for (const embedded::Tool& t : embedded::tools()) linked += std::string(", ") + t.program;
+        fprintf(stderr, "synthgui: no built-in tool '%s' (fasm2frames, bit2uf2, sta-prep, bram-fom, bram-init, pr-partial, pr-block-json, pin-cells, at-gen, at-decode%s)\n", tool, linked.c_str());
         return 2;
     }
     QApplication app(argc, argv);

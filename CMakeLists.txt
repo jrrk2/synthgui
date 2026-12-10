@@ -11,7 +11,7 @@ find_package(Qt6 REQUIRED COMPONENTS Widgets)
 # the converters the pipeline runs as `synthgui --tool NAME` (tools/): the bitstream path needs no Python
 set(SYNTHGUI_TOOLS tools/fasm2frames/fasm2frames.cpp tools/bit2uf2/bit2uf2.cpp tools/sta_prep/sta_prep.cpp tools/bram_fom/bram_fom.cpp
     tools/pr_partial/pr_partial.cpp tools/pr_block_json/pr_block_json.cpp tools/pin_cells/pin_cells.cpp tools/at_gen/at_gen.cpp tools/at_decode/at_decode.cpp
-    tools/bram_init/bram_init.cpp)
+    tools/bram_init/bram_init.cpp tools/embedded/embedded.cpp)
 set(SYNTHGUI_VERSION "0.1.4" CACHE STRING "version shown in the app bundle")
 option(SYNTHGUI_BUNDLE "build synthgui.app (scripts/package-macos.sh) instead of the bare build/synthgui" OFF)
 # The logo (assets/OpenXC7Logo.jpg; assets/make-icons.py makes the files): the window icon is in every build, the app
@@ -38,6 +38,29 @@ set_target_properties(synthgui PROPERTIES
     MACOSX_BUNDLE_ICON_FILE "synthgui.icns"
     MACOSX_BUNDLE_COPYRIGHT "Jonathan Kimmitt")
 target_link_libraries(synthgui PRIVATE Qt6::Widgets)
+# The third-party tools linked in (tools/embedded/): a directory of scripts/tool-objects.sh's objects, usually
+# build-deps/toolobjs. Each NAME.o found is linked with the libraries its NAME.libs lists, and `synthgui --tool PROGRAM`
+# runs it; the flow then starts those tools as synthgui itself, so a package is one program to sign. Empty: none.
+set(SYNTHGUI_STATIC_TOOLS "" CACHE PATH "scripts/tool-objects.sh's output directory: link the third-party tools into synthgui")
+if(SYNTHGUI_STATIC_TOOLS)
+    set(embedded_libs)
+    foreach(t verilator nextpnr sta openfpgaloader xc7frames2bit tileverilog lvs_equiv)
+        set(obj "${SYNTHGUI_STATIC_TOOLS}/${t}.o")
+        if(EXISTS "${obj}")
+            target_sources(synthgui PRIVATE "${obj}")
+            set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+            set_property(SOURCE tools/embedded/embedded.cpp APPEND PROPERTY COMPILE_DEFINITIONS "SYNTHGUI_TOOL_${t}")
+            file(STRINGS "${SYNTHGUI_STATIC_TOOLS}/${t}.libs" libs)
+            list(APPEND embedded_libs ${libs})
+            message(STATUS "synthgui: ${t} linked in (${obj})")
+        endif()
+    endforeach()
+    # keep the order (a static library before what it needs), drop repeats from the end
+    list(REVERSE embedded_libs)
+    list(REMOVE_DUPLICATES embedded_libs)
+    list(REVERSE embedded_libs)
+    target_link_libraries(synthgui PRIVATE ${embedded_libs})
+endif()
 # Windows: Qt, its plugins and every other DLL the build loads beside build/synthgui.exe, so it also starts from File
 # Explorer (MSYS2's and the Qt kit's DLLs are not on the system PATH). SYNTHGUI_DEPLOY=OFF to skip.
 option(SYNTHGUI_DEPLOY "Windows: copy the DLLs synthgui.exe needs beside it after each build" ON)

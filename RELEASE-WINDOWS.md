@@ -9,18 +9,44 @@ described in the README (*Windows*); this file is the release procedure.
 
 | Path in the zip | Contents |
 | --- | --- |
-| `bin/` | `synthgui.exe`, Qt (windeployqt) and the MinGW runtime |
-| `build-deps/prefix/bin/` | `verilator_bin.exe`, `sta.exe`, `openFPGALoader.exe` |
+| `bin/` | `synthgui.exe`, with Verilator, nextpnr-himbaechel, OpenSTA, openFPGALoader, xc7frames2bit, tileverilog and lvs_equiv linked in; Qt (windeployqt), the MinGW runtime and the other DLLs it loads |
+| `share/himbaechel/xilinx/` | nextpnr's xc7a50t and xc7vx485t chip databases |
 | `build-deps/prefix/share/`, `lib/tcl8.6` | Verilator's include files, openFPGALoader's data, Tcl's script library for `sta` |
-| `build-deps/nextpnr/` | `nextpnr-himbaechel.exe` and the xc7a50t and xc7vx485t chip databases |
-| `build-deps/fasm2netlist/` | `tileverilog.exe`, `lvs_equiv.exe` |
-| `build-deps/prjxray/tools/` | `xc7frames2bit.exe` |
 | `deps/prjxray-db/` | the Artix-7 and Virtex-7 families |
 | `xc7/`, `projects/`, `example.json` | cell models and the example projects |
 | `README-Windows.txt`, `LICENSE` | running it, the WinUSB driver step for JTAG, and the GPL-3.0 |
 
-Every directory with programs has the MINGW64 DLLs they load beside them, and synthgui runs the step commands itself
-(`directPieces` in `main.cpp`), so no shell is needed.
+`synthgui.exe` is the only executable. The third-party tools are linked into it (*One program*, below), and the flow
+starts each as `synthgui.exe --tool NAME`, a process of its own, as it started the separate executables before. synthgui
+runs the step commands itself (`directPieces` in `main.cpp`), so no shell is needed.
+
+## One program
+
+So that one Authenticode signature covers every program in the package, the tools with their own maintainers are not
+shipped as executables of their own:
+
+1. `scripts/tool-objects.sh`, after `scripts/build-deps.sh`, takes the link command each tool's build used and links
+   the same objects and static libraries with `-r` into one object per tool, `build-deps/toolobjs/NAME.o`. Its `main`
+   is renamed `NAME_main`; its other strong definitions are made local, so two tools may define the same name (ABC
+   inside Verilator and OpenSTA both carry a CUDD; tileverilog and lvs_equiv share `regmap.cpp`). Weak and COMDAT
+   definitions (C++ inline and template code) stay global for the final link to merge, as within one program; the
+   script lists any it finds in two tools outside the C++ standard library, which must be the same code (today: Eigen,
+   shared by nextpnr and OpenSTA; FlexLexer's typeinfo; fasm2netlist's own library, in both of its tools). The shared
+   and system libraries each named go to `NAME.libs`; a static library built into `build-deps/prefix` (libusb, hidapi,
+   libftdi) goes into the object, since the package job has no `build-deps/prefix`.
+2. `-DSYNTHGUI_STATIC_TOOLS=build-deps/toolobjs` links them into synthgui (`tools/embedded/`), and
+   `synthgui.exe --tool verilator_bin ARGS` runs Verilator.
+3. `runDirect` in `main.cpp` starts a step's `verilator_bin`, `nextpnr-himbaechel`, `sta`, ... as synthgui itself with
+   `--tool`, recognising them by file name, so the project files are unchanged. Each still runs in its own process:
+   its memory, its global state and its `exit()` go with that process, as they did with the separate executables.
+
+Two things moved for this. nextpnr finds its chip databases from its executable's directory (`bin/`), so they are in
+`share/himbaechel/` beside `bin/`. And OpenSTA's `tcl86.dll` is now in `bin/`, where it would look for its script
+library at `lib/tcl8.6`; synthgui sets `TCL_LIBRARY` to `build-deps/prefix/lib/tcl8.6` for it instead. Verilator is
+linked without jemalloc, which would have replaced the whole program's malloc.
+
+`package-windows.sh` checks that each tool starts through `synthgui.exe --tool` with only Windows on the PATH.
+`SEPARATE_TOOLS=1 scripts/package-windows.sh` packages them as separate executables, as before.
 
 ## Making a release (GitHub Actions)
 
@@ -29,10 +55,10 @@ built cached between runs (only MSYS2's own packages are installed):
 
 | Job | Builds | Time on a hosted runner |
 | --- | --- | --- |
-| `tools` | CUDD, prjxray's `xc7frames2bit`, fasm2netlist, OpenSTA, openFPGALoader (with libusb, hidapi, libftdi) | about 13 min |
-| `verilator` | Verilator with ABC (the synthesis fork) | about 28 min |
-| `nextpnr` | nextpnr-himbaechel, and both chip databases generated from prjxray-db | about 17 min |
-| `package` | synthgui, `scripts/package-windows.sh`, the zip, the draft release | about 5 min |
+| `tools` | CUDD, prjxray's `xc7frames2bit`, fasm2netlist, OpenSTA, openFPGALoader (with libusb, hidapi, libftdi); their objects | about 13 min |
+| `verilator` | Verilator with ABC (the synthesis fork); its object | about 28 min |
+| `nextpnr` | nextpnr-himbaechel, and both chip databases generated from prjxray-db; its object | about 17 min |
+| `package` | synthgui with the objects linked in, `scripts/package-windows.sh`, the zip, the draft release | about 5 min |
 
 The first three run in parallel; a whole run took 33 minutes. The runners are real x86-64 Windows VMs (4 CPUs, 16 GB),
 not emulated: Windows is slow at builds that start many processes (MSYS2 emulates `fork`) and touch many small files.
@@ -55,8 +81,10 @@ Download the run's artifact (`gh run download RUN --repo jrrk2/synthgui --name s
 folder, and with neither MSYS2 nor bash available (for example `PATH` set to `C:\Windows\System32;C:\Windows` and
 `MSYS2_ROOT` pointing at a folder that does not exist, so synthgui cannot add `C:\msys64\mingw64\bin`):
 
-- Start each program once (`bin\synthgui.exe`, everything under `build-deps\...\*.exe`). On a PC with Smart App Control
-  on, any refusal shows in the event log *Microsoft-Windows-CodeIntegrity/Operational* (event 3077).
+- Start `bin\synthgui.exe` once, and each tool in it once (`bin\synthgui.exe --tool nextpnr-himbaechel --version`,
+  likewise `verilator_bin --version`, `sta -version`, `openFPGALoader --Version`, `xc7frames2bit --help`, `tileverilog`,
+  `lvs_equiv`). On a PC with Smart App Control on, any refusal shows in the event log
+  *Microsoft-Windows-CodeIntegrity/Operational* (event 3077).
 - `bin\synthgui.exe --project projects\sonata_johnson.json --run synth,pnr,fom,sta,lvs,bit,uf2,program`, with a
   Sonata plugged in and its Interface 0 on WinUSB.
 - `bin\synthgui.exe --project projects\johnson.json --run synth,pnr,lvs,bit` (VC707, xc7vx485t).
@@ -95,14 +123,15 @@ zip, `signtool sign /fd SHA256 /tr http://time.certum.pl /td SHA256 /a bin\synth
 zip the folder again under the same name and put it on the draft with `gh release upload TAG ZIP --clobber`, with the
 new SHA-256 in the notes.
 
-Until a release has been signed its notes say so. Only `synthgui.exe` is signed unless `--sign` adds to it; the other
-projects' tools and the DLLs are bundled unsigned.
+Until a release has been signed its notes say so. `synthgui.exe` is the package's one executable, and with the
+third-party tools linked into it (*One program*) its signature covers them too. The DLLs (Qt, the MinGW runtime, Tcl,
+Boost, zlib) are bundled unsigned.
 
 Why signing matters: Windows 11's Smart App Control judges unsigned programs one by one and can block any of them, and
 a user cannot allow a single program, only turn Smart App Control off (and Windows only lets it back on after a reset).
 It blocked a stripped `openFPGALoader.exe` here while letting the unstripped one run, which is why the package leaves
-openFPGALoader unstripped. Signing `synthgui.exe` covers synthgui itself; the bundled tools stay unsigned until their
-own projects sign them.
+openFPGALoader unstripped. That was the reason for *One program*: signing `synthgui.exe` now covers every tool the flow
+runs, and Smart App Control has one signed program to judge instead of eight unsigned ones.
 
 Other routes, looked at and not taken: Azure Artifact Signing
 takes individual developers only in the US and Canada, and its organisation validation needs a legal entity in public
