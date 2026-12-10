@@ -147,8 +147,14 @@ done
 if [ $ONE = 1 ]; then
     for t in "verilator_bin --version" "nextpnr-himbaechel --version" "openFPGALoader --Version" "xc7frames2bit --help" \
              "tileverilog" "lvs_equiv" "sta -version"; do
-        o=$(PATH=/c/Windows/System32 "$OUT/bin/synthgui.exe" --tool $t 2>&1 < /dev/null | head -1 || true)
-        if [ -z "$o" ]; then echo "synthgui.exe --tool $t printed nothing" >&2; bad=1; else echo "  --tool $t: $o"; fi
+        # shellcheck disable=SC2086
+        rc=0
+        o=$(PATH=/c/Windows/System32 "$OUT/bin/synthgui.exe" --tool $t 2>&1 < /dev/null) || rc=$?
+        if [ -z "$o" ]; then
+            echo "synthgui.exe --tool $t printed nothing (exit status $rc)" >&2; bad=1
+        else
+            echo "  --tool $t: $(echo "$o" | head -1) (exit status $rc)"
+        fi
     done
 fi
 echo "$OUT: $(du -sm "$OUT" | cut -f1) MB"
