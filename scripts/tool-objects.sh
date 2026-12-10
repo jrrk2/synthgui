@@ -49,6 +49,12 @@ unwrap_cmd() {
     printf '%s' "${best:-$c}"
 }
 
+# a path as MSYS spells it (D:/a/x or D:\a\x is /d/a/x), so it compares with this script's own; others unchanged
+msys_path() {
+    case $1 in ?:[/\\]*) if command -v cygpath > /dev/null; then cygpath -u "$1"; return; fi ;; esac
+    printf '%s' "$1"
+}
+
 # the link command of TARGET in the CMake build DIR, as "WORKDIR<TAB>COMMAND"
 cmake_link() {
     local dir=$1 target=$2 f
@@ -84,7 +90,7 @@ make_object() {
     read -ra a <<< "$cmd"
     # the compiler as a Windows path (C:\msys64\mingw64\bin\c++.exe): bash runs it by its MSYS path
     a[0]=${a[0]//\"/}
-    case ${a[0]} in *\\*|?:*) command -v cygpath > /dev/null && a[0]=$(cygpath -u "${a[0]}") ;; esac
+    case ${a[0]} in *\\*|?:*) a[0]=$(msys_path "${a[0]}") ;; esac
     for x in "${a[@]:1}"; do
         x=${x//\"/}
         if [ $skip = 1 ]; then skip=0; continue; fi
@@ -101,10 +107,12 @@ make_object() {
     # openFPGALoader on Windows) goes into the object: synthgui's link, on another machine, has no build-deps/prefix
     local -a ldirs=() keep_libs=()
     for x in ${args[@]+"${args[@]}"}; do
-        case "$x" in -L*) ldirs+=("$(cd "$wd" && realpath -m "${x#-L}")") ;; esac
+        case "$x" in -L*) ldirs+=("$(cd "$wd" && realpath -m "$(msys_path "${x#-L}")")") ;; esac
     done
     local bdreal d lib found
     bdreal=$(realpath -m "$bd")
+    # and where this checkout installs them, in case the command names them without -L
+    ldirs+=("$bdreal/prefix/lib")
     for x in ${libs[@]+"${libs[@]}"}; do
         found=
         case "$x" in
