@@ -14,6 +14,7 @@
 
 #include "project.h"
 #include "tools/common/toolio.hpp"
+#include "tools/embedded/embedded.hpp"
 
 // tools/: the converters the pipeline steps run as `synthgui --tool NAME`
 int fasm2frames_main(int argc, char** argv);
@@ -187,9 +188,13 @@ inline bool toolMain(const char* program, int argc, char** argv, int& rc) {
     if (argc < 3 || strcmp(argv[1], "--tool")) return false;
     char** targv = argv + 2;
     const int targc = argc - 2;
+    // a third-party tool linked in (tools/embedded/): the flow starts it so, as a process of its own
+    if (const embedded::Tool* t = embedded::forProgram(targv[0])) { rc = t->main(targc, targv); return true; }
     if (auto fn = builtinTool(targv[0])) { rc = fn(targc, targv); return true; }
-    fprintf(stderr, "%s: no built-in tool '%s' (fasm2frames, bit2uf2, sta-prep, bram-fom, bram-init, pr-partial, pr-block-json, pin-cells, at-gen, at-decode, autotune)\n",
-            program, targv[0]);
+    std::string linked;
+    for (const embedded::Tool& t : embedded::tools()) linked += std::string(", ") + t.program;
+    fprintf(stderr, "%s: no built-in tool '%s' (fasm2frames, bit2uf2, sta-prep, bram-fom, bram-init, pr-partial, pr-block-json, pin-cells, at-gen, at-decode, autotune%s)\n",
+            program, targv[0], linked.c_str());
     rc = 2;
     return true;
 }
@@ -293,11 +298,15 @@ private:
         if (onStart) onStart(m_cur, cmd);
         m_t0 = QDateTime::currentMSecsSinceEpoch();
         m_pieces = splitPieces(cmd);
-#ifdef Q_OS_WIN
-        // without a shell when the command allows it: then the flow needs no bash (and no MSYS) at all
-        m_cwd = m_p.work;
-        if (const QList<Piece> d = directPieces(cmd); !d.isEmpty()) m_pieces = d;
+        // without a shell when the command allows it: then the flow needs no bash (and no MSYS) at all. Elsewhere too when
+        // the third-party tools are linked in (tools/embedded/): a shell would look for their separate executables
+#ifndef Q_OS_WIN
+        if (!embedded::tools().empty())
 #endif
+        {
+            m_cwd = m_p.work;
+            if (const QList<Piece> d = directPieces(cmd); !d.isEmpty()) m_pieces = d;
+        }
         runPiece();
     }
     void appendLog(const QByteArray& b) {
@@ -391,6 +400,18 @@ private:
         // a path as the step wrote it (CreateProcess adds .exe), or a name looked up on the tools' PATH
         QString exe = prog.contains('/') || prog.contains('\\') ? path(prog)
                     : QStandardPaths::findExecutable(prog, env.value("PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts));
+        // a third-party tool linked into this program (tools/embedded/): this program with --tool, in a process of
+        // its own as the separate executable would be, so the package has one executable to sign
+        if (const embedded::Tool* t = embedded::forProgram(prog.toStdString())) {
+            appendLog(QString("(%1: the copy linked into synthgui)\n").arg(t->program).toLocal8Bit());
+            exe = QCoreApplication::applicationFilePath();
+            w.prepend(QString::fromUtf8(t->program));
+            w.prepend("--tool");
+            // OpenSTA: tcl86.dll looks for Tcl's script library beside itself, which is now synthgui's directory
+            const QString tcl = Project::repoRoot() + "/build-deps/prefix/lib/tcl8.6";
+            if (!strcmp(t->program, "sta") && !env.contains("TCL_LIBRARY") && QFileInfo::exists(tcl + "/init.tcl"))
+                env.insert("TCL_LIBRARY", QDir::toNativeSeparators(tcl));
+        }
         if (exe.isEmpty()) return fail(prog + ": command not found");
         startProcess(exe, w, m_cwd, env);
     }

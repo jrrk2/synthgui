@@ -17,11 +17,11 @@ endif()
 # the converters the pipeline runs as `synthgui --tool NAME` (tools/): the bitstream path needs no Python
 set(SYNTHGUI_TOOLS tools/fasm2frames/fasm2frames.cpp tools/bit2uf2/bit2uf2.cpp tools/sta_prep/sta_prep.cpp tools/bram_fom/bram_fom.cpp
     tools/pr_partial/pr_partial.cpp tools/pr_block_json/pr_block_json.cpp tools/pin_cells/pin_cells.cpp tools/at_gen/at_gen.cpp tools/at_decode/at_decode.cpp
-    tools/bram_init/bram_init.cpp tools/autotune/autotune.cpp)
+    tools/bram_init/bram_init.cpp tools/autotune/autotune.cpp tools/embedded/embedded.cpp)
 # the flow without the window (cli.cpp): QtCore only
 add_executable(synthcli cli.cpp ${SYNTHGUI_TOOLS})
 target_link_libraries(synthcli PRIVATE Qt6::Core)
-set(SYNTHGUI_VERSION "0.1.4" CACHE STRING "version shown in the app bundle")
+set(SYNTHGUI_VERSION "0.1.5" CACHE STRING "version shown in the app bundle")
 option(SYNTHGUI_BUNDLE "build synthgui.app (scripts/package-macos.sh) instead of the bare build/synthgui" OFF)
 # The logo (assets/OpenXC7Logo.jpg; assets/make-icons.py makes the files): the window icon is in every build, the app
 # bundle gets the .icns, synthgui.exe gets the .ico as a resource.
@@ -48,6 +48,48 @@ if(SYNTHGUI_GUI)
         MACOSX_BUNDLE_ICON_FILE "synthgui.icns"
         MACOSX_BUNDLE_COPYRIGHT "Jonathan Kimmitt")
     target_link_libraries(synthgui PRIVATE Qt6::Widgets)
+endif()
+# The third-party tools linked in (tools/embedded/): a directory of scripts/tool-objects.sh's objects, usually
+# build-deps/toolobjs. Each NAME.o found is linked with the libraries its NAME.libs lists, and `synthgui --tool PROGRAM`
+# runs it; the flow then starts those tools as synthgui itself, so a package is one program to sign. Empty: none.
+set(SYNTHGUI_STATIC_TOOLS "" CACHE PATH "scripts/tool-objects.sh's output directory: link the third-party tools into synthgui")
+if(SYNTHGUI_STATIC_TOOLS AND SYNTHGUI_GUI)
+    # A tool runs on synthgui's main thread, so with synthgui's stack: on Windows the executable's header sets it, 2 MB
+    # from MinGW's linker, where Verilator's recursion on a design ran out (it has 8 MB on Linux and macOS). 256 MB is
+    # reserved address space only; pages are committed as the stack grows.
+    if(MINGW)
+        target_link_options(synthgui PRIVATE "-Wl,--stack,268435456")
+    endif()
+    set(embedded_libs)
+    foreach(t verilator nextpnr sta openfpgaloader xc7frames2bit tileverilog lvs_equiv)
+        set(obj "${SYNTHGUI_STATIC_TOOLS}/${t}.o")
+        set(arc "${SYNTHGUI_STATIC_TOOLS}/${t}.a")
+        if(EXISTS "${arc}")
+            # Windows: the tool's objects, renamed, linked whole as its own build links them (tool-objects.sh)
+            target_link_libraries(synthgui PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${arc}>")
+            set(obj "${arc}")
+        elseif(EXISTS "${obj}")
+            target_sources(synthgui PRIVATE "${obj}")
+            set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+        endif()
+        if(EXISTS "${obj}")
+            target_compile_definitions(synthgui PRIVATE "SYNTHGUI_TOOL_${t}")
+            file(STRINGS "${SYNTHGUI_STATIC_TOOLS}/${t}.libs" libs)
+            foreach(lib ${libs})
+                # a renamed library in the tools' directory (Windows), else as the tool's link named it
+                if(NOT lib MATCHES "^-" AND NOT IS_ABSOLUTE "${lib}" AND EXISTS "${SYNTHGUI_STATIC_TOOLS}/${lib}")
+                    set(lib "${SYNTHGUI_STATIC_TOOLS}/${lib}")
+                endif()
+                list(APPEND embedded_libs "${lib}")
+            endforeach()
+            message(STATUS "synthgui: ${t} linked in (${obj})")
+        endif()
+    endforeach()
+    # keep the order (a static library before what it needs), drop repeats from the end
+    list(REVERSE embedded_libs)
+    list(REMOVE_DUPLICATES embedded_libs)
+    list(REVERSE embedded_libs)
+    target_link_libraries(synthgui PRIVATE ${embedded_libs})
 endif()
 # Windows: Qt, its plugins and every other DLL the build loads beside the programs, so they also start from File
 # Explorer (MSYS2's and the Qt kit's DLLs are not on the system PATH). SYNTHGUI_DEPLOY=OFF to skip.

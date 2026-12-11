@@ -116,7 +116,12 @@ sta() {
         cp /usr/include/FlexLexer.h "$prefix/include/flex/"
         win=(-DBUILD_TESTS=OFF -DFLEX_INCLUDE_DIR="$prefix/include/flex")
     fi
-    cmake -S "$deps/OpenSTA" -B "$out/OpenSTA" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" -DCUDD_DIR="$prefix" \
+    # No LTO on MINGW64, as for nextpnr: OpenSTA turns it on for Release itself (CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE,
+    # which no -D overrides), and GCC's LTO cannot make the relocatable object tool-objects.sh links into synthgui.exe
+    # from it ("two or more sections for .gnu.lto_..."). RelWithDebInfo with Release's flags is the same code without it.
+    local build_type=Release
+    if [ "$mingw" ]; then build_type=RelWithDebInfo; win+=(-DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O3 -DNDEBUG" -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O3 -DNDEBUG"); fi
+    cmake -S "$deps/OpenSTA" -B "$out/OpenSTA" -DCMAKE_BUILD_TYPE=$build_type -DCMAKE_INSTALL_PREFIX="$prefix" -DCUDD_DIR="$prefix" \
         ${win[@]+"${win[@]}"} \
         ${tcl:+-DTCL_LIBRARY="$tcl/lib/libtcl8.6.dylib" -DTCL_HEADER="$tcl/include/tcl-tk/tcl.h"}
     cmake --build "$out/OpenSTA" --parallel "$jobs"

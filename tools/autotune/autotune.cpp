@@ -33,7 +33,9 @@
 // congestion separated the layouts router2 routed (0.04% or fewer cells over 300) from four of the five it did not
 // (0.17% or more).  --rank estimate ranks by the estimate alone, as before.
 //
-// POSIX only for now (posix_spawn, process groups); Windows would need CreateProcess and job objects.
+// Probes run as processes of their own: posix_spawn in a process group, or on Windows CreateProcess in a job object, so
+// a probe stopped at its deadline takes whatever it started with it. A tool linked into this program (tools/embedded/)
+// runs as this program with --tool NAME, as the flow runs it.
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -42,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -52,15 +55,28 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#endif
 #include "../common/minijson.hpp"
 #include "../common/toolio.hpp"
+#include "../embedded/embedded.hpp"
 
+#ifndef _WIN32
 extern char** environ;
+#endif
 
 namespace {
 
@@ -97,13 +113,183 @@ std::string join(const Args& a, const char* sep = " ") {
 
 // ------------------------------------------------------------------ processes
 
+// the program a probe runs: a tool linked into this program (tools/embedded/) is this program with --tool NAME, as the
+// flow starts it (runDirect in flow.h); anything else as named
+std::string self_exe() {
+#ifdef _WIN32
+    std::wstring w(32768, L'\0');
+    DWORD n = GetModuleFileNameW(nullptr, w.data(), (DWORD)w.size());
+    w.resize(n);
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), len, nullptr, nullptr);
+    return s;
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string s(size, '\0');
+    if (_NSGetExecutablePath(s.data(), &size) != 0) return {};
+    s.resize(strlen(s.c_str()));
+    return s;
+#else
+    char b[4096];
+    ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+    return n > 0 ? std::string(b, (size_t)n) : std::string();
+#endif
+}
+
+Args resolve(const Args& argv) {
+    if (argv.empty()) return argv;
+    const embedded::Tool* t = embedded::forProgram(argv[0]);
+    if (!t) return argv;
+    std::string self = self_exe();
+    if (self.empty()) return argv;
+    Args a{self, "--tool", t->program};
+    a.insert(a.end(), argv.begin() + 1, argv.end());
+    return a;
+}
+
+// an exit status as a shell gives it: the code, or 128 + the signal that ended it (an assertion's abort: 134). -1 is kept
+// for a run this tool stopped at a deadline, so a crash is never taken for a run that was only slow.
+#ifdef _WIN32
+
+// Windows: each probe in a job object of its own, so a stop also ends whatever it started; output to its log through an
+// inherited handle. A crash's NTSTATUS (0xC0000005 ...) counts as 255.
+struct Proc {
+    HANDLE process = nullptr;
+    HANDLE job = nullptr;
+    std::string log;
+    bool ok() const { return process != nullptr; }
+};
+
+std::wstring widen(const std::string& s) {
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), len);
+    return w;
+}
+
+// one argument as CommandLineToArgvW (and the C runtime) reads it back
+void quote_arg(std::wstring& cmd, const std::wstring& a) {
+    if (!cmd.empty()) cmd += L' ';
+    if (!a.empty() && a.find_first_of(L" \t\n\v\"") == std::wstring::npos) { cmd += a; return; }
+    cmd += L'"';
+    for (size_t i = 0;; i++) {
+        size_t bs = 0;
+        while (i < a.size() && a[i] == L'\\') i++, bs++;
+        if (i == a.size()) { cmd.append(bs * 2, L'\\'); break; }
+        if (a[i] == L'"') cmd.append(bs * 2 + 1, L'\\');
+        else cmd.append(bs, L'\\');
+        cmd += a[i];
+    }
+    cmd += L'"';
+}
+
+int exit_code(DWORD code) { return code > 255 ? 255 : (int)code; }
+
+// start argv with its standard handles as given (inheritable), in a new job; Proc.process null when it did not start
+Proc start(const Args& argv0, HANDLE in, HANDLE out) {
+    Args argv = resolve(argv0);
+    Proc p;
+    std::wstring cmd;
+    for (auto& s : argv) quote_arg(cmd, widen(s));
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in;
+    si.hStdOutput = out;
+    si.hStdError = out;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr,
+                        &si, &pi))
+        return p;
+    p.job = CreateJobObjectW(nullptr, nullptr);
+    if (p.job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(p.job, JobObjectExtendedLimitInformation, &li, sizeof li);
+        AssignProcessToJobObject(p.job, pi.hProcess);
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    p.process = pi.hProcess;
+    return p;
+}
+
+HANDLE open_inheritable(const std::wstring& path, bool write) {
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    return CreateFileW(path.c_str(), write ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                       write ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+// start argv with stdout and stderr to log
+Proc spawn(const Args& argv, const std::string& log) {
+    HANDLE out = open_inheritable(widen(log), true);
+    HANDLE in = open_inheritable(L"NUL", false);
+    Proc p;
+    if (out != INVALID_HANDLE_VALUE && in != INVALID_HANDLE_VALUE) p = start(argv, in, out);
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+    if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    p.log = log;
+    return p;
+}
+
+void release(Proc& p) {
+    if (p.process) CloseHandle(p.process);
+    if (p.job) CloseHandle(p.job);
+    p.process = p.job = nullptr;
+}
+
+// whether p has ended, with its exit code; not waiting
+bool finished(Proc& p, int& rc) {
+    if (WaitForSingleObject(p.process, 0) != WAIT_OBJECT_0) return false;
+    DWORD code = 255;
+    GetExitCodeProcess(p.process, &code);
+    rc = exit_code(code);
+    release(p);
+    return true;
+}
+
+void stop(Proc& p) {
+    if (!p.process) return;
+    if (p.job) TerminateJobObject(p.job, 1);
+    else TerminateProcess(p.process, 1);
+    WaitForSingleObject(p.process, 5000);
+    release(p);
+}
+
+// run argv with its output passed through as it comes; its exit code
+int run_through(const Args& argv) {
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE rd, wr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE in = open_inheritable(L"NUL", false);
+    Proc p = start(argv, in, wr);
+    CloseHandle(wr);
+    if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    if (!p.ok()) { CloseHandle(rd); return -1; }
+    char buf[4096];
+    DWORD n;
+    while (ReadFile(rd, buf, sizeof buf, &n, nullptr) && n > 0) toolio::write(false, buf, n);
+    CloseHandle(rd);
+    WaitForSingleObject(p.process, INFINITE);
+    int rc = 255;
+    finished(p, rc);
+    return rc;
+}
+
+#else
+
 struct Proc {
     pid_t pid = -1;
     std::string log;
+    bool ok() const { return pid > 0; }
 };
 
 // start argv with stdout and stderr to log, in a process group of its own (so a stop reaches its threads' children)
-Proc spawn(const Args& argv, const std::string& log) {
+Proc spawn(const Args& argv0, const std::string& log) {
+    Args argv = resolve(argv0);
     Proc p;
     p.log = log;
     std::vector<char*> cargv;
@@ -124,36 +310,31 @@ Proc spawn(const Args& argv, const std::string& log) {
     return p;
 }
 
-// an exit status as a shell gives it: the code, or 128 + the signal that ended it (an assertion's abort: 134). -1 is kept
-// for a run this tool stopped at a deadline, so a crash is never taken for a run that was only slow.
 int exit_code(int st) { return WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 255; }
 
-void stop(pid_t pid) {
-    if (pid <= 0) return;
-    kill(-pid, SIGTERM);
-    for (int i = 0; i < 20; i++) {
-        if (waitpid(pid, nullptr, WNOHANG) == pid) return;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    kill(-pid, SIGKILL);
-    waitpid(pid, nullptr, 0);
+bool finished(Proc& p, int& rc) {
+    int st = 0;
+    if (waitpid(p.pid, &st, WNOHANG) != p.pid) return false;
+    rc = exit_code(st);
+    p.pid = -1;
+    return true;
 }
 
-// run argv to completion (or the deadline); its exit code, -1 when stopped or not started
-int run_wait(const Args& argv, const std::string& log, Clock::time_point deadline) {
-    Proc p = spawn(argv, log);
-    if (p.pid < 0) return -1;
-    while (true) {
-        int st = 0;
-        pid_t r = waitpid(p.pid, &st, WNOHANG);
-        if (r == p.pid) return exit_code(st);
-        if (Clock::now() >= deadline) { stop(p.pid); return -1; }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+void stop(Proc& p) {
+    if (p.pid <= 0) return;
+    kill(-p.pid, SIGTERM);
+    for (int i = 0; i < 20; i++) {
+        if (waitpid(p.pid, nullptr, WNOHANG) == p.pid) { p.pid = -1; return; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    kill(-p.pid, SIGKILL);
+    waitpid(p.pid, nullptr, 0);
+    p.pid = -1;
 }
 
 // run argv with its output passed through as it comes; its exit code
-int run_through(const Args& argv) {
+int run_through(const Args& argv0) {
+    Args argv = resolve(argv0);
     int fds[2];
     if (pipe(fds) != 0) return -1;
     std::vector<char*> cargv;
@@ -177,6 +358,20 @@ int run_through(const Args& argv) {
     int st = 0;
     waitpid(pid, &st, 0);
     return exit_code(st);
+}
+
+#endif
+
+// run argv to completion (or the deadline); its exit code, -1 when stopped or not started
+int run_wait(const Args& argv, const std::string& log, Clock::time_point deadline) {
+    Proc p = spawn(argv, log);
+    if (!p.ok()) return -1;
+    while (true) {
+        int rc;
+        if (finished(p, rc)) return rc;
+        if (Clock::now() >= deadline) { stop(p); return -1; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
 }
 
 // ------------------------------------------------------------------ the command
@@ -552,7 +747,7 @@ void run_probes(std::vector<Probe>& probes, const Args& base, const std::string&
                 cmdf << join(a) << "\n";
             }
             Proc p = spawn(a, pr.log);
-            if (p.pid < 0) { pr.rc = -1; next++; continue; }
+            if (!p.ok()) { pr.rc = -1; next++; continue; }
             running.push_back({next, p, Clock::now()});
             next++;
         }
@@ -565,11 +760,11 @@ void run_probes(std::vector<Probe>& probes, const Args& base, const std::string&
         }
         if (next < probes.size() && Clock::now() >= deadline) next = probes.size();  // the rest do not start
         for (size_t i = 0; i < running.size();) {
-            int st = 0;
-            pid_t r = waitpid(running[i].p.pid, &st, WNOHANG);
+            int rc = 0;
+            const bool done = finished(running[i].p, rc);
             Probe& pr = probes[running[i].idx];
-            if (r == running[i].p.pid) {
-                pr.rc = exit_code(st);
+            if (done) {
+                pr.rc = rc;
                 pr.secs = secs_since(running[i].t0);
                 if (pr.rc == 0) {
                     if (metrics && !pr.route) {
@@ -587,7 +782,7 @@ void run_probes(std::vector<Probe>& probes, const Args& base, const std::string&
                             pr.secs, pr.rc == 0 ? ", " : "", pr.fmax_text.c_str());
                 running.erase(running.begin() + i);
             } else if (Clock::now() >= deadline) {
-                stop(running[i].p.pid);
+                stop(running[i].p);
                 pr.rc = -1;
                 pr.secs = secs_since(running[i].t0);
                 toolio::out("autotune:   %-24s stopped at the deadline after %.0f s\n", pr.name.c_str(), pr.secs);
@@ -661,11 +856,14 @@ int autotune_main(int argc, char** argv) {
     }
     cmd.parse();
     if (dir.empty()) {
-        dir = cmd.write_path.empty() ? "." : cmd.write_path.substr(0, cmd.write_path.rfind('/') == std::string::npos ? 0 : cmd.write_path.rfind('/'));
+        dir = cmd.write_path.empty() ? "." : cmd.write_path.substr(0, cmd.write_path.find_last_of("/\\") == std::string::npos ? 0 : cmd.write_path.find_last_of("/\\"));
         if (dir.empty()) dir = ".";
     }
     std::string adir = dir + "/autotune";
-    mkdir(adir.c_str(), 0755);
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(adir, ec);
+    }
     const unsigned ncpu = std::max(1u, std::thread::hardware_concurrency());
     if (jobs <= 0) jobs = (int)std::max(1u, std::min(4u, ncpu / 2));
     const int cores = cores_opt > 0 ? cores_opt : (int)ncpu;   // shared by the probes that run at once
