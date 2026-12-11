@@ -54,8 +54,29 @@ jobs:
           # flex is keg-only: OpenSTA's CMake finds its FlexLexer.h through this (as flow.yml's macOS job)
           echo "CMAKE_PREFIX_PATH=$(brew --prefix flex)" >> "$GITHUB_ENV"
 
+      # the tools' whole build trees (tool-objects.sh links their objects), kept per submodule commits and build-deps.sh
+      - name: Restore the tool builds
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          key: onebin-${{ runner.os }}-${{ hashFiles('.gitmodules', 'scripts/build-deps.sh') }}-${{ github.sha }}
+          restore-keys: onebin-${{ runner.os }}-${{ hashFiles('.gitmodules', 'scripts/build-deps.sh') }}-
+          path: build-deps
+
       - name: Build the tools
-        run: scripts/build-deps.sh verilator prjxray nextpnr fasm2netlist sta ofl
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          echo "deps: $(git ls-tree HEAD deps/ | shasum -a 256 | cut -c1-16)" 
+          [ -f build-deps/deps.key ] && [ "$(cat build-deps/deps.key)" = "$(git ls-tree HEAD deps/ | shasum -a 256)" ] ||
+            { rm -rf build-deps; scripts/build-deps.sh verilator prjxray nextpnr fasm2netlist sta ofl; }
+          git ls-tree HEAD deps/ | shasum -a 256 > build-deps/deps.key
+
+      - name: Save the tool builds
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: onebin-${{ runner.os }}-${{ hashFiles('.gitmodules', 'scripts/build-deps.sh') }}-${{ github.sha }}
+          path: build-deps
 
       - name: The tools as objects
         run: scripts/tool-objects.sh

@@ -55,6 +55,24 @@ msys_path() {
     printf '%s' "$1"
 }
 
+# DIR PATH: PATH made absolute against DIR, its . and .. resolved by name, as realpath -m does (macOS's has no -m)
+abspath() {
+    local p=$2 part n
+    local -a parts=()
+    case $p in /*) ;; *) p=$1/$p ;; esac
+    set -f
+    local IFS=/
+    for part in $p; do
+        case $part in
+            ''|.) ;;
+            ..) n=${#parts[@]}; [ "$n" -gt 0 ] && unset "parts[$((n - 1))]" ;;
+            *) parts+=("$part") ;;
+        esac
+    done
+    set +f
+    if [ ${#parts[@]} -gt 0 ]; then printf '/%s' "${parts[@]}"; else printf /; fi
+}
+
 # the link command of TARGET in the CMake build DIR, as "WORKDIR<TAB>COMMAND"
 cmake_link() {
     local dir=$1 target=$2 f
@@ -252,10 +270,10 @@ make_object() {
     # openFPGALoader on Windows) goes into the object: synthgui's link, on another machine, has no build-deps/prefix
     local -a ldirs=() keep_libs=()
     for x in ${args[@]+"${args[@]}"}; do
-        case "$x" in -L*) ldirs+=("$(cd "$wd" && realpath -m "$(msys_path "${x#-L}")")") ;; esac
+        case "$x" in -L*) ldirs+=("$(abspath "$wd" "$(msys_path "${x#-L}")")") ;; esac
     done
     local bdreal d lib found
-    bdreal=$(realpath -m "$bd")
+    bdreal=$(abspath "$PWD" "$bd")
     # and where this checkout installs them, in case the command names them without -L
     ldirs+=("$bdreal/prefix/lib")
     for x in ${libs[@]+"${libs[@]}"}; do
