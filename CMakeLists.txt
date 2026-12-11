@@ -83,6 +83,13 @@ if(SYNTHGUI_STATIC_TOOLS AND SYNTHGUI_GUI)
                 list(APPEND embedded_libs "${lib}")
             endforeach()
             message(STATUS "synthgui: ${t} linked in (${obj})")
+            # nextpnr finds its chip databases in share/ beside its executable or the directory above, now synthgui's:
+            # in a build tree that is build/share, linked to the share/ of the nextpnr build beside the objects
+            # (build-deps/nextpnr/share). A package has share/ beside bin/ instead.
+            get_filename_component(np_share "${SYNTHGUI_STATIC_TOOLS}/../nextpnr/share" ABSOLUTE)
+            if(t STREQUAL "nextpnr" AND EXISTS "${np_share}" AND NOT EXISTS "${CMAKE_BINARY_DIR}/share")
+                file(CREATE_LINK "${np_share}" "${CMAKE_BINARY_DIR}/share" SYMBOLIC)
+            endif()
         endif()
     endforeach()
     # keep the order (a static library before what it needs), drop repeats from the end
