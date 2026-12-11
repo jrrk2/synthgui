@@ -59,9 +59,11 @@ jobs:
         id: cache
         uses: actions/cache/restore@v4
         with:
-          key: onebin-${{ runner.os }}-${{ hashFiles('.gitmodules', 'scripts/build-deps.sh') }}-${{ github.sha }}
-          restore-keys: onebin-${{ runner.os }}-${{ hashFiles('.gitmodules', 'scripts/build-deps.sh') }}-
-          path: build-deps
+          key: onebin2-${{ runner.os }}-${{ hashFiles('.gitmodules', 'scripts/build-deps.sh') }}-${{ github.sha }}
+          restore-keys: onebin2-${{ runner.os }}-${{ hashFiles('.gitmodules', 'scripts/build-deps.sh') }}-
+          path: |
+            build-deps
+            deps/verilator/third_party/abc/libabc.a
 
       - name: Build the tools
         if: steps.cache.outputs.cache-hit != 'true'
@@ -75,8 +77,10 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          key: onebin-${{ runner.os }}-${{ hashFiles('.gitmodules', 'scripts/build-deps.sh') }}-${{ github.sha }}
-          path: build-deps
+          key: onebin2-${{ runner.os }}-${{ hashFiles('.gitmodules', 'scripts/build-deps.sh') }}-${{ github.sha }}
+          path: |
+            build-deps
+            deps/verilator/third_party/abc/libabc.a
 
       - name: The tools as objects
         run: scripts/tool-objects.sh
