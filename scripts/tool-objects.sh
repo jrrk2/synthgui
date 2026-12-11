@@ -178,11 +178,46 @@ make_archive() {
     say "$name: $(du -h "$out/$name.a" | cut -f1) in $n inputs, $(wc -l < "$out/$name.strong") definitions renamed, libraries: ${libs[*]:-none}"
 }
 
+# macOS: NAME WORKDIR COMPILER LTO LIBS... -- ARGS...  Apple's toolchain has no objcopy, and its linker does steps 2
+# and 3 itself in a second relocatable link: -alias gives main its new name, and -exported_symbols_list keeps only the
+# listed symbols global -- NAME_main and the weak definitions (C++ inline and template code, "weak external" in nm -m),
+# for the final link to merge -- while every other global becomes private extern, which a relocatable link turns into
+# a local symbol (as it does unless -keep_private_externs).  Clang allocates registers without looking into what it
+# calls (no IPA-RA, unlike GCC on Windows), so a merged copy of a weak function built by another tool is safe to call.
+make_macho() {
+    local name=$1 wd=$2 cc=$3 lto=$4; shift 4
+    local -a libs=() args=()
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do libs+=("$1"); shift; done
+    shift
+    args=("$@")
+    # LTO bitcode is compiled to machine code by the relocatable link itself
+    (cd "$wd" && "$cc" -r -nostdlib "${args[@]}" -o "$out/$name.raw.o")
+    printf '%s\n' ${libs[@]+"${libs[@]}"} > "$out/$name.libs"
+    # the global definitions: "weak external" stay global, the rest become local
+    nm -m -g -U "$out/$name.raw.o" | awk -v w="$out/$name.weak.u" -v l="$out/$name.localize" '
+        { sym = $NF }
+        sym == "_main" { next }
+        / weak external / { print sym > w; next }
+        { print sym > l }'
+    touch "$out/$name.weak.u" "$out/$name.localize"
+    LC_ALL=C sort -u "$out/$name.weak.u" > "$out/$name.weak"
+    { cat "$out/$name.weak"; echo "_${name}_main"; } > "$out/$name.exported"
+    "$cc" -r -nostdlib "$out/$name.raw.o" -Wl,-alias,_main,"_${name}_main" \
+        -Wl,-exported_symbols_list,"$out/$name.exported" -o "$out/$name.o"
+    # the check that it worked: main under its new name, nothing of the tool's own left global but weak definitions
+    nm -m -g -U "$out/$name.o" | grep -q " _${name}_main\$" || { echo "$name: no _${name}_main in $name.o" >&2; exit 1; }
+    local strong
+    strong=$(nm -m -g -U "$out/$name.o" | grep -v ' weak external ' | grep -vc " _${name}_main\$" || true)
+    [ "$strong" = 0 ] || { echo "$name: $strong strong definitions still global in $name.o" >&2; exit 1; }
+    rm -f "$out/$name.raw.o" "$out/$name.weak.u"
+    say "$name: $(du -h "$out/$name.o" | cut -f1), $(wc -l < "$out/$name.localize") definitions local, libraries: ${libs[*]:-none}"
+}
+
 # NAME WORKDIR COMMAND: steps 1-4 above
 make_object() {
     local name=$1 wd=$2 cmd=$3
     local -a a args=() libs=()
-    local lto=0 skip=0 x
+    local lto=0 skip=0 fw=0 x
     read -ra a <<< "$cmd"
     # the compiler as a Windows path (C:\msys64\mingw64\bin\c++.exe): bash runs it by its MSYS path
     a[0]=${a[0]//\"/}
@@ -199,12 +234,17 @@ make_object() {
     for x in "${a[@]:1}"; do
         x=${x//\"/}
         if [ $skip = 1 ]; then skip=0; continue; fi
+        # macOS: -framework NAME is one library in two words
+        if [ $fw = 1 ]; then fw=0; libs+=("-framework $x"); continue; fi
         case "$x" in
             -o) skip=1 ;;
+            -framework) fw=1 ;;
             -Wl,--dependency-file=*|-Wl,--out-implib,*|-Wl,--major-image-version,*|-Wl,--subsystem,*|-static-libgcc|-static-libstdc++) ;;
+            # macOS: final-link options that a relocatable link (-r) refuses or has no use for
+            -Wl,-search_paths_first|-Wl,-headerpad_max_install_names|-Wl,-dead_strip|-Wl,-dead_strip_dylibs|-Wl,-rpath,*) ;;
             -flto*) lto=1 ;;
             -fno-fat-lto-objects) ;;
-            *.so|*.so.*|*.dylib|*.dll.a|*.lib|-l*|-pthread|-framework) libs+=("$x") ;;
+            *.so|*.so.*|*.dylib|*.tbd|*.dll.a|*.lib|-l*|-pthread) libs+=("$x") ;;
             *) args+=("$x") ;;
         esac
     done
@@ -233,6 +273,7 @@ make_object() {
     done
     libs=(${keep_libs[@]+"${keep_libs[@]}"})
     if [ "$win" = 1 ]; then make_archive "$name" "$wd" ${libs[@]+"${libs[@]}"} -- "${args[@]}"; return; fi
+    case $machine in *apple-darwin*) make_macho "$name" "$wd" "${a[0]}" "$lto" ${libs[@]+"${libs[@]}"} -- "${args[@]}"; return ;; esac
     local extra=()
     # one partition: GCC 15's partitioner fails on a relocatable LTO link (lto-partition.cc:236)
     [ $lto = 1 ] && extra=(-flto=auto -flto-partition=one -flinker-output=nolto-rel)

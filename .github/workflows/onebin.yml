@@ -1,0 +1,94 @@
+# One program on Linux and macOS, as the Windows package is (windows-release.yml): the tools built from the submodules
+# (scripts/build-deps.sh), turned into objects (scripts/tool-objects.sh: ELF on Linux, Mach-O on macOS), linked into
+# synthgui (SYNTHGUI_STATIC_TOOLS), and the quick projects' flow run with the tools' own executables deleted, so every
+# step goes through synthgui --tool NAME. Run by hand (Actions > one program > Run workflow); nothing is cached, as
+# tool-objects.sh needs the tools' build trees, not only their executables.
+name: one program
+
+on:
+  push:
+    branches: [onebin-unix]   # until this is on main, where a workflow_dispatch can be started from
+  workflow_dispatch:
+    inputs:
+      projects:
+        description: 'projects to run the flow of'
+        default: sonata_johnson sonata_hyperram johnson counter vc707_calc vc707_ledtest
+
+permissions:
+  contents: read
+
+env:
+  APT_PACKAGES: >-
+    build-essential cmake ninja-build autoconf automake libtool bison flex libfl-dev help2man perl python3
+    zlib1g-dev libboost-program-options-dev libboost-iostreams-dev libboost-thread-dev libboost-filesystem-dev
+    libboost-system-dev libeigen3-dev tcl-dev libreadline-dev swig libgtest-dev libjemalloc-dev
+    libusb-1.0-0-dev libftdi1-dev libhidapi-dev libudev-dev pkgconf qt6-base-dev libgl-dev jq
+  # the standalone executables, deleted before the flow runs
+  TOOL_BINS: >-
+    build-deps/prefix/bin/verilator_bin build-deps/prefix/bin/verilator_bin_dbg build-deps/prefix/bin/sta
+    build-deps/prefix/bin/openFPGALoader build-deps/nextpnr/nextpnr-himbaechel build-deps/fasm2netlist/tileverilog
+    build-deps/fasm2netlist/lvs_equiv build-deps/prjxray/tools/xc7frames2bit
+
+jobs:
+  onebin:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    name: one program (${{ matrix.os }})
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init --depth 1
+
+      - name: Install packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
+      - name: Install packages (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install qt cmake ninja boost eigen autoconf automake libtool bison flex help2man tcl-tk@8 swig libffi pkgconf jq libusb hidapi libftdi
+          # flex is keg-only: OpenSTA's CMake finds its FlexLexer.h through this (as flow.yml's macOS job)
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix flex)" >> "$GITHUB_ENV"
+
+      - name: Build the tools
+        run: scripts/build-deps.sh verilator prjxray nextpnr fasm2netlist sta ofl
+
+      - name: The tools as objects
+        run: scripts/tool-objects.sh
+
+      - name: Link them into synthgui
+        run: |
+          qt=; [ "$RUNNER_OS" = macOS ] && qt=-DCMAKE_PREFIX_PATH="$(brew --prefix qt)"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSYNTHGUI_STATIC_TOOLS="$PWD/build-deps/toolobjs" $qt
+          cmake --build build
+          ls -la build/synthgui
+          if [ "$RUNNER_OS" = macOS ]; then otool -L build/synthgui; else ldd build/synthgui; fi
+
+      - name: Each tool inside synthgui
+        run: |
+          rm -f $TOOL_BINS
+          export QT_QPA_PLATFORM=offscreen
+          for t in "verilator_bin --version" "nextpnr-himbaechel --version" "sta -version" "openFPGALoader --Version" \
+                   "xc7frames2bit --help" "tileverilog --help" "lvs_equiv --help"; do
+            set -- $t
+            printf '%-20s ' "$1"
+            out=$(build/synthgui --tool "$@" 2>&1 < /dev/null); rc=$?
+            echo "rc=$rc $(echo "$out" | head -1 | cut -c1-80)"
+          done
+
+      - name: Run the flow
+        timeout-minutes: 60
+        run: ARTIFACTS=ci-out CI_BASELINE=off scripts/ci-flow.sh ${{ inputs.projects || 'sonata_johnson sonata_hyperram johnson counter vc707_calc vc707_ledtest' }}
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: onebin-${{ matrix.os }}
+          path: ci-out
+          retention-days: 14
+          if-no-files-found: ignore
