@@ -32,7 +32,7 @@ permissions:
 env:
   APT_PACKAGES: >-
     g++-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 mingw-w64-tools
-    cmake ninja-build autoconf automake libtool make bison flex help2man perl python3 swig
+    cmake ninja-build autoconf automake libtool make bison flex libfl-dev help2man perl python3 swig
     libeigen3-dev libboost-program-options-dev libgl-dev pkgconf curl git zip ccache
 
 jobs:

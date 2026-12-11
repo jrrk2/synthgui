@@ -19,7 +19,7 @@
 #   synthgui-VERSION-windows-x64/ and its .zip: the package, laid out as scripts/package-windows.sh lays it out
 #
 # Needs (Ubuntu/Debian): g++-mingw-w64-x86-64-posix (the POSIX-threads compiler, for std::thread), cmake, ninja-build,
-# autoconf, automake, libtool, make, bison, flex, perl, python3 (nextpnr's chip database generator), swig (OpenSTA),
+# autoconf, automake, libtool, make, bison, flex, libfl-dev (FlexLexer.h), perl, python3 (nextpnr's chip database generator), swig (OpenSTA),
 # libeigen3-dev, libboost-program-options-dev (bbasm), curl, git; for Qt's host tools, libgl-dev or nothing (no
 # OpenGL is used); wine for `check`.
 set -euo pipefail
