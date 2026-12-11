@@ -1,5 +1,5 @@
-# Windows build of synthgui and the tools it runs, from source on GitHub-hosted runners, attached to a draft release when
-# a v*-windows tag is pushed.
+# Windows build of synthgui and the tools it runs, cross-compiled from source on Linux runners with MinGW-w64
+# (scripts/cross-windows.sh): no MSYS2 and no Windows runner. Attached to a draft release when a v*-windows tag is pushed.
 #
 #   Run by hand (Actions > Windows release > Run workflow): the zip is kept as the run's artifact "synthgui-windows".
 #   git tag v0.1.2-windows && git push origin v0.1.2-windows: the same, plus a draft release with the zip, to check
@@ -8,12 +8,16 @@
 # The zip is unsigned: it is signed by hand afterwards (RELEASE-WINDOWS.md, Signing), as a Certum certificate's key
 # stays in Certum's cloud and cannot be used from a runner.
 #
-# Nothing built is cached between runs: every binary in the zip comes from this run (scripts/build-deps.sh,
-# scripts/package-windows.sh). The MSYS2 packages are MSYS2's own builds.
+# Nothing built is cached between runs: every binary in the zip comes from this run, the libraries (Boost, Qt, Tcl,
+# zlib, libusb, hidapi, libftdi) from their release sources, checked against their SHA-256 in the script.
 #
-# One program: each job also turns the tools it built into objects (scripts/tool-objects.sh, build-deps/toolobjs/),
-# and the package job links them into synthgui.exe, so the zip has one executable to sign. The separate executables
-# are kept as artifacts too (SEPARATE_TOOLS=1 scripts/package-windows.sh packages them as before).
+# One program, statically linked: Qt, the C++ runtime and every tool (Verilator, nextpnr-himbaechel, OpenSTA,
+# openFPGALoader, xc7frames2bit, tileverilog, lvs_equiv) are inside bin/synthgui.exe, which loads only Windows' own
+# DLLs. The package job runs each tool inside it under Wine before zipping.
+#
+# Jobs: libs (the static libraries; Qt is most of it), then the tools in three jobs at once, each turning what it built
+# into archives for the link (scripts/tool-objects.sh), then package. Between jobs the files go as tar files, which keep
+# the executable bits of Qt's host tools.
 name: Windows release
 
 on:
@@ -26,134 +30,80 @@ permissions:
   contents: read
 
 env:
-  MSYS2_PACKAGES: >-
-    make autoconf automake libtool bison flex help2man git patch gperf zip bzip2
-    mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf
-    mingw-w64-x86_64-boost mingw-w64-x86_64-eigen3 mingw-w64-x86_64-tcl mingw-w64-x86_64-swig mingw-w64-x86_64-zlib
-    mingw-w64-x86_64-python mingw-w64-x86_64-readline mingw-w64-x86_64-dlfcn mingw-w64-x86_64-z3
-    mingw-w64-x86_64-qt6-base
+  APT_PACKAGES: >-
+    g++-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 mingw-w64-tools
+    cmake ninja-build autoconf automake libtool make bison flex help2man perl python3 swig
+    libeigen3-dev libboost-program-options-dev libgl-dev pkgconf curl git zip ccache
 
 jobs:
-  # CUDD, prjxray's xc7frames2bit, fasm2netlist, OpenSTA, openFPGALoader (with libusb, hidapi and libftdi)
+  libs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init --depth 1 deps/cudd deps/fasm2netlist
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends $APT_PACKAGES
+      - run: scripts/cross-windows.sh libs
+      - run: tar -C build-cross -cf xlibs.tar prefix host qt-host-path
+      - uses: actions/upload-artifact@v4
+        with: { name: xlibs, path: xlibs.tar, if-no-files-found: error, compression-level: 1 }
+
   tools:
-    runs-on: windows-latest
-    timeout-minutes: 180
+    needs: libs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: verilator
+            submodules: deps/verilator
+            steps: verilator
+            toolobjs: verilator
+            keep: prefix/share/verilator
+          - name: nextpnr
+            submodules: deps/nextpnr deps/prjxray-db
+            steps: nextpnr
+            toolobjs: nextpnr
+            keep: build-deps/nextpnr/share/himbaechel/xilinx/chipdb-xc7a50t.bin build-deps/nextpnr/share/himbaechel/xilinx/chipdb-xc7vx485t.bin
+          - name: others
+            submodules: deps/OpenSTA deps/openFPGALoader deps/prjxray deps/fasm2netlist
+            steps: sta ofl prjxray fasm2netlist
+            toolobjs: sta openfpgaloader xc7frames2bit tileverilog lvs_equiv
+            keep: prefix/share/openFPGALoader
     steps:
-      - run: git config --global core.autocrlf false   # CRLF breaks the autotools and generator scripts
       - uses: actions/checkout@v4
-      - run: git submodule update --init --depth 1 deps/cudd deps/OpenSTA deps/fasm2netlist deps/openFPGALoader deps/prjxray
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: true
-      - name: Install MSYS2 packages
-        shell: msys2 {0}
-        run: |   # a mirror that stalls fails the whole transaction: try again
-          for i in 1 2 3; do pacman -S --needed --noconfirm $MSYS2_PACKAGES && exit 0; sleep 30; done; exit 1
-      - shell: msys2 {0}
-        run: scripts/build-deps.sh cudd prjxray fasm2netlist sta ofl
-      - shell: msys2 {0}
-        run: scripts/tool-objects.sh sta openfpgaloader xc7frames2bit tileverilog lvs_equiv
+      - run: git submodule update --init --depth 1 ${{ matrix.submodules }}
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends $APT_PACKAGES
+      - uses: actions/download-artifact@v4
+        with: { name: xlibs }
+      - run: mkdir -p build-cross && tar -C build-cross -xf xlibs.tar && rm xlibs.tar
+      - run: scripts/cross-windows.sh ${{ matrix.steps }}
+      - run: TOOLOBJS="${{ matrix.toolobjs }}" scripts/cross-windows.sh toolobjs
+      - run: tar -C build-cross -cf tools-${{ matrix.name }}.tar build-deps/toolobjs ${{ matrix.keep }}
       - uses: actions/upload-artifact@v4
-        with:
-          name: tools
-          if-no-files-found: error
-          path: |
-            build-deps/toolobjs
-            build-deps/prefix/bin/sta.exe
-            build-deps/prefix/bin/openFPGALoader.exe
-            build-deps/prefix/share/openFPGALoader
-            build-deps/fasm2netlist/tileverilog.exe
-            build-deps/fasm2netlist/lvs_equiv.exe
-            build-deps/prjxray/tools/xc7frames2bit.exe
+        with: { name: 'tools-${{ matrix.name }}', path: 'tools-${{ matrix.name }}.tar', if-no-files-found: error, compression-level: 1 }
 
-  # Verilator with ABC (the synthesis fork)
-  verilator:
-    runs-on: windows-latest
-    timeout-minutes: 240
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - run: git submodule update --init --depth 1 deps/verilator
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: true
-      - name: Install MSYS2 packages
-        shell: msys2 {0}
-        run: |   # a mirror that stalls fails the whole transaction: try again
-          for i in 1 2 3; do pacman -S --needed --noconfirm $MSYS2_PACKAGES && exit 0; sleep 30; done; exit 1
-      - shell: msys2 {0}
-        run: scripts/build-deps.sh verilator
-      - shell: msys2 {0}
-        run: scripts/tool-objects.sh verilator
-      - uses: actions/upload-artifact@v4
-        with:
-          name: verilator
-          if-no-files-found: error
-          path: |
-            build-deps/toolobjs
-            build-deps/prefix/bin/verilator_bin.exe
-            build-deps/prefix/share/verilator
-
-  # nextpnr-himbaechel and the xc7a50t and xc7vx485t chip databases, generated from prjxray-db here
-  nextpnr:
-    runs-on: windows-latest
-    timeout-minutes: 330
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - run: git submodule update --init --depth 1 deps/nextpnr deps/prjxray-db
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: true
-      - name: Install MSYS2 packages
-        shell: msys2 {0}
-        run: |   # a mirror that stalls fails the whole transaction: try again
-          for i in 1 2 3; do pacman -S --needed --noconfirm $MSYS2_PACKAGES && exit 0; sleep 30; done; exit 1
-      - shell: msys2 {0}
-        run: scripts/build-deps.sh nextpnr
-      - shell: msys2 {0}
-        run: scripts/tool-objects.sh nextpnr
-      - uses: actions/upload-artifact@v4
-        with:
-          name: nextpnr
-          if-no-files-found: error
-          path: |
-            build-deps/toolobjs
-            build-deps/nextpnr/nextpnr-himbaechel.exe
-            build-deps/nextpnr/share/himbaechel/xilinx/chipdb-*.bin
-
-  # synthgui itself, the package, signing, the zip and (for a tag) the draft release
+  # synthgui itself, the package, the check under Wine, the zip and (for a tag) the draft release
   package:
-    needs: [tools, verilator, nextpnr]
-    runs-on: windows-latest
+    needs: tools
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: write         # the draft release
     steps:
-      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - run: git submodule update --init --depth 1 deps/prjxray-db
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: true
-      - name: Install MSYS2 packages
-        shell: msys2 {0}
-        run: |   # a mirror that stalls fails the whole transaction: try again
-          for i in 1 2 3; do pacman -S --needed --noconfirm $MSYS2_PACKAGES && exit 0; sleep 30; done; exit 1
-      # each artifact unpacks below the directory its files have in common: build-deps/, since each has toolobjs/
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends $APT_PACKAGES wine64
       - uses: actions/download-artifact@v4
-        with: { name: tools, path: build-deps }
+        with: { pattern: 'xlibs', merge-multiple: true }
       - uses: actions/download-artifact@v4
-        with: { name: verilator, path: build-deps }
-      - uses: actions/download-artifact@v4
-        with: { name: nextpnr, path: build-deps }
+        with: { pattern: 'tools-*', merge-multiple: true }
+      - run: |
+          mkdir -p build-cross
+          for t in xlibs.tar tools-*.tar; do tar -C build-cross -xf "$t" && rm "$t"; done
       # a v*-windows tag names the version (v0.1.5-pre1-windows: 0.1.5-pre1); otherwise CMakeLists.txt's
       - id: version
-        shell: msys2 {0}
         run: |
           ref="${{ github.ref_name }}"
           if [ "${{ github.ref_type }}" = tag ] && [ "${ref%-windows}" != "$ref" ]; then
@@ -162,20 +112,14 @@ jobs:
             v=$(sed -n 's/^set(SYNTHGUI_VERSION "\([^"]*\)".*/\1/p' CMakeLists.txt)
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
-      - shell: msys2 {0}
+      - id: zip
         env:
           SYNTHGUI_VERSION: ${{ steps.version.outputs.version }}
-        run: scripts/package-windows.sh
-
-      - name: Zip
-        id: zip
-        shell: msys2 {0}
         run: |
-          name=synthgui-${{ steps.version.outputs.version }}-windows-x64
-          rm -f build-release/$name.zip
-          (cd build-release && zip -qr -9 "$OLDPWD/build-release/$name.zip" $name)
-          echo "zip=build-release/$name.zip" >> "$GITHUB_OUTPUT"
-          echo "sha256=$(sha256sum build-release/$name.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          scripts/cross-windows.sh synthgui package check
+          zip=build-cross/synthgui-$SYNTHGUI_VERSION-windows-x64.zip
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum $zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: synthgui-windows
@@ -184,7 +128,6 @@ jobs:
 
       - name: Draft release
         if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

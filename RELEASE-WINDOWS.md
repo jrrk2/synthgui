@@ -50,18 +50,28 @@ linked without jemalloc, which would have replaced the whole program's malloc.
 
 ## Making a release (GitHub Actions)
 
-`.github/workflows/windows-release.yml` builds everything from source on GitHub-hosted Windows runners, with nothing
-built cached between runs (only MSYS2's own packages are installed):
+`.github/workflows/windows-release.yml` builds everything from source on GitHub-hosted **Linux** runners with the
+MinGW-w64 cross compiler (`scripts/cross-windows.sh`): no MSYS2 and no Windows runner. Nothing built is cached between
+runs; the libraries come from their release sources, checked against the SHA-256s in the script:
 
-| Job | Builds | Time on a hosted runner |
-| --- | --- | --- |
-| `tools` | CUDD, prjxray's `xc7frames2bit`, fasm2netlist, OpenSTA, openFPGALoader (with libusb, hidapi, libftdi); their objects | about 13 min |
-| `verilator` | Verilator with ABC (the synthesis fork); its object | about 28 min |
-| `nextpnr` | nextpnr-himbaechel, and both chip databases generated from prjxray-db; its object | about 17 min |
-| `package` | synthgui with the objects linked in, `scripts/package-windows.sh`, the zip, the draft release | about 5 min |
+| Job | Builds |
+| --- | --- |
+| `libs` | static Boost, Qt base (with its host tools), Tcl, zlib, libusb, hidapi, libftdi, CUDD, CaDiCaL |
+| `tools` (3 at once) | Verilator with ABC; nextpnr-himbaechel and both chip databases; OpenSTA, openFPGALoader, `xc7frames2bit`, tileverilog, lvs_equiv. Each job makes its tools' archives (`scripts/tool-objects.sh`) |
+| `package` | synthgui.exe, statically linked with Qt, the C++ runtime and the tool archives; the folder; each tool started under Wine; the zip; the draft release |
 
-The first three run in parallel; a whole run took 33 minutes. The runners are real x86-64 Windows VMs (4 CPUs, 16 GB),
-not emulated: Windows is slow at builds that start many processes (MSYS2 emulates `fork`) and touch many small files.
+`synthgui.exe` is then the package's only program and loads only Windows' own DLLs (the package step fails otherwise).
+The same script builds it on any Linux machine: `scripts/cross-windows.sh` (all of it from scratch took 27 minutes on 20
+cores; the steps are `libs tools toolobjs synthgui package check`, and each can be run again on its own).
+
+Everything is compiled with `-fno-ipa-ra` (the script's compiler wrappers): in one statically linked program an inline
+function's COMDAT copy comes from whichever object the linker takes first, and GCC's interprocedural register allocation
+had Qt keep a pointer in a register that ABC's copy of `std::mt19937::_M_gen_rand` uses, which corrupted Qt's random
+generator and crashed synthgui as it started its first tool. Tools run on synthgui's main thread, so `synthgui.exe` has
+a 256 MB stack reserve (Verilator's recursion overflowed MinGW's 2 MB default).
+
+`scripts/build-deps.sh` and `scripts/package-windows.sh` still build under MSYS2 MINGW64 on Windows itself, with
+synthgui and Qt as DLLs; the release no longer uses them.
 
 Steps:
 

@@ -54,6 +54,12 @@ endif()
 # runs it; the flow then starts those tools as synthgui itself, so a package is one program to sign. Empty: none.
 set(SYNTHGUI_STATIC_TOOLS "" CACHE PATH "scripts/tool-objects.sh's output directory: link the third-party tools into synthgui")
 if(SYNTHGUI_STATIC_TOOLS AND SYNTHGUI_GUI)
+    # A tool runs on synthgui's main thread, so with synthgui's stack: on Windows the executable's header sets it, 2 MB
+    # from MinGW's linker, where Verilator's recursion on a design ran out (it has 8 MB on Linux and macOS). 256 MB is
+    # reserved address space only; pages are committed as the stack grows.
+    if(MINGW)
+        target_link_options(synthgui PRIVATE "-Wl,--stack,268435456")
+    endif()
     set(embedded_libs)
     foreach(t verilator nextpnr sta openfpgaloader xc7frames2bit tileverilog lvs_equiv)
         set(obj "${SYNTHGUI_STATIC_TOOLS}/${t}.o")
