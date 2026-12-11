@@ -42,13 +42,13 @@ OUT=$B/synthgui-$VER-windows-x64
 BD=build-deps
 
 ONE=0
-if [ "${SEPARATE_TOOLS:-0}" != 1 ] && ls $BD/toolobjs/*.o >/dev/null 2>&1; then ONE=1; fi
+if [ "${SEPARATE_TOOLS:-0}" != 1 ] && ls $BD/toolobjs/*.[oa] >/dev/null 2>&1; then ONE=1; fi
 toolobjs=
 [ $ONE = 1 ] && toolobjs=$PWD/$BD/toolobjs
 # given either way: the cache would keep a setting the command line no longer names
 cmake -S . -B $B/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSYNTHGUI_VERSION="$VER" -DSYNTHGUI_STATIC_TOOLS="$toolobjs" >/dev/null
 cmake --build $B/build --parallel "${JOBS:-$(nproc)}"
-echo "tools: $([ $ONE = 1 ] && echo "linked into synthgui.exe ($(ls $BD/toolobjs/*.o | xargs -n1 basename | tr '\n' ' '))" || echo "separate executables")"
+echo "tools: $([ $ONE = 1 ] && echo "linked into synthgui.exe ($(ls $BD/toolobjs/*.[oa] | xargs -n1 basename | tr '\n' ' '))" || echo "separate executables")"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/bin"
@@ -74,6 +74,9 @@ fi
 copy $BD/prefix/share/verilator "$OUT/$BD/prefix/share/verilator"
 copy $BD/prefix/share/openFPGALoader "$OUT/$BD/prefix/share/openFPGALoader"
 rm -rf "$OUT/$BD/prefix/share/verilator/examples"
+# Verilator's install puts copies of its programs in share/verilator/bin/ for its perl wrapper, which the flow does not
+# use (it runs verilator_bin from build-deps/prefix/bin, or inside synthgui.exe): no executables there
+rm -f "$OUT/$BD/prefix/share/verilator/bin/"*.exe
 # nextpnr finds share/ beside or above its executable: build-deps/nextpnr/ for its own, bin/../ inside synthgui.exe
 chipdbs=$OUT/$BD/nextpnr/share/himbaechel/xilinx
 [ $ONE = 1 ] && chipdbs=$OUT/share/himbaechel/xilinx
@@ -126,6 +129,12 @@ for dir in "$OUT/bin" "$OUT/$BD/prefix/bin" "$OUT/$BD/nextpnr" "$OUT/$BD/fasm2ne
         [ $new = 1 ] || break
     done
 done
+
+# ---- one program: no other executable in the package (each would need a signature of its own)
+if [ $ONE = 1 ]; then
+    others=$(find "$OUT" -iname '*.exe' ! -path "$OUT/bin/synthgui.exe")
+    if [ -n "$others" ]; then echo "executables besides synthgui.exe:" >&2; echo "$others" >&2; exit 1; fi
+fi
 
 # ---- nothing may still come from MSYS2: run each program with only Windows on the PATH
 bad=0
