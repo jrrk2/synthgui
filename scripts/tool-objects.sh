@@ -290,6 +290,16 @@ make_object() {
         if [ -n "$found" ]; then args+=("$found"); else keep_libs+=("$x"); fi
     done
     libs=(${keep_libs[@]+"${keep_libs[@]}"})
+    # the -L directories outside this checkout go with the libraries, for synthgui's link to find them there too
+    # (Homebrew's /opt/homebrew/lib, which is not on macOS's default search path); not on Windows, whose libraries are
+    # in the prefix the package job unpacks
+    if [ "$win" = 0 ] && [ ${#libs[@]} -gt 0 ]; then
+        local -a dirs=()
+        for d in ${ldirs[@]+"${ldirs[@]}"}; do
+            case "$d" in "$bdreal"/*) ;; *) dirs+=("-L$d") ;; esac
+        done
+        libs=(${dirs[@]+"${dirs[@]}"} "${libs[@]}")
+    fi
     if [ "$win" = 1 ]; then make_archive "$name" "$wd" ${libs[@]+"${libs[@]}"} -- "${args[@]}"; return; fi
     case $machine in *apple-darwin*) make_macho "$name" "$wd" "${a[0]}" "$lto" ${libs[@]+"${libs[@]}"} -- "${args[@]}"; return ;; esac
     local extra=()
