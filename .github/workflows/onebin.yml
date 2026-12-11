@@ -50,7 +50,7 @@ jobs:
       - name: Install packages (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install qt cmake ninja boost eigen autoconf automake libtool bison flex help2man tcl-tk@8 swig libffi pkgconf jq libusb hidapi libftdi
+          brew install qt cmake ninja boost eigen autoconf automake libtool bison flex help2man tcl-tk@8 swig libffi pkgconf googletest jq libusb hidapi libftdi
           # flex is keg-only: OpenSTA's CMake finds its FlexLexer.h through this (as flow.yml's macOS job)
           echo "CMAKE_PREFIX_PATH=$(brew --prefix flex)" >> "$GITHUB_ENV"
 
@@ -76,7 +76,7 @@ jobs:
                    "xc7frames2bit --help" "tileverilog --help" "lvs_equiv --help"; do
             set -- $t
             printf '%-20s ' "$1"
-            out=$(build/synthgui --tool "$@" 2>&1 < /dev/null); rc=$?
+            rc=0; out=$(build/synthgui --tool "$@" 2>&1 < /dev/null) || rc=$?
             echo "rc=$rc $(echo "$out" | head -1 | cut -c1-80)"
           done
 
