@@ -324,6 +324,9 @@ make_object() {
     LC_ALL=C sort -u "$out/$name.weak.u" > "$out/$name.weak"
     rm -f "$out/$name.weak.u"
     $OBJCOPY --localize-symbols="$out/$name.localize" "$out/$name.ren.o" "$out/$name.o"
+    # no debug information (KEEP_DEBUG=1 keeps it): Verilator's object is 448 MB with it and 85 MB without, nextpnr's
+    # 294 MB and 7 MB, which matters for a CI cache and a package; the code is the same
+    [ -n "${KEEP_DEBUG:-}" ] || $OBJCOPY --strip-debug "$out/$name.o"
     drop_exports "$out/$name.o"
     rm -f "$out/$name.raw.o" "$out/$name.ren.o"
     say "$name: $(du -h "$out/$name.o" | cut -f1), $(wc -l < "$out/$name.localize") definitions local, libraries: ${libs[*]:-none}"

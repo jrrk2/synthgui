@@ -295,13 +295,19 @@ alike. On macOS install the prerequisites with Homebrew first:
 
 and configure the GUI with `cmake -S . -B build -DCMAKE_PREFIX_PATH=$(brew --prefix qt)`.
 
+**One program.** `scripts/tool-objects.sh` turns each tool built there into one object (ELF, Mach-O or Windows
+archives), and `-DSYNTHGUI_STATIC_TOOLS=$PWD/build-deps/toolobjs` links them into synthgui; the flow then starts each as
+`synthgui --tool NAME`, a process of its own, and the tools' executables are not needed. The packages for all three
+systems are built this way (one program to sign), and so is CI. The bitstreams are the same either way.
+
 ### CI
 
 `.github/workflows/flow.yml` builds synthgui and runs the example projects' flow on Ubuntu 24.04 on every push that
 changes the source (GUI, `tools/`, `projects/`, `xc7/`, `sta/`, the submodule pointers, `build-deps.sh`): one job per
 project, every step but programming, its logs and bitstream kept as an artifact and a step table in the job summary.
 `scripts/ci-flow.sh PROJECT...` is that run, and works locally too. The tools are built once per set of submodule commits
-and cached. The long designs (cdc6000, the Ethernet and ROM-Linux SoCs) run weekly, or from *Run workflow* with projects `long`.
+and cached as objects, which each job links into synthgui. A package job on each system builds the release's package and
+runs the flow from it, unpacked elsewhere. The long designs (cdc6000, the Ethernet and ROM-Linux SoCs) run weekly, or from *Run workflow* with projects `long`.
 
 Each project is also checked for what a step's exit status does not say: nextpnr met every clock target (a design with no clock passes), and the
 frames (the bitstream's content) are the ones recorded for the platform in `ci/expected/<platform>.txt` (`Darwin-arm64.txt`, `Linux-x86_64.txt`). The

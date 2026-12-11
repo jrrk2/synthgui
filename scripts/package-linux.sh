@@ -4,6 +4,13 @@
 #
 #   scripts/package-linux.sh
 #   FAMILIES="artix7 virtex7 kintex7" CHIPDBS="xc7a50t xc7vx485t" SYNTHGUI_VERSION=0.2.0 scripts/package-linux.sh
+#   SEPARATE_TOOLS=1 scripts/package-linux.sh     the third-party tools as their own executables, as before
+#
+# ONE PROGRAM, as on Windows and macOS: when scripts/tool-objects.sh has made build-deps/toolobjs/, the third-party tools
+# (Verilator, nextpnr-himbaechel, OpenSTA, openFPGALoader, xc7frames2bit, tileverilog, lvs_equiv) are linked into
+# bin/synthgui (SYNTHGUI_STATIC_TOOLS, tools/embedded/) and the flow starts each as synthgui --tool NAME. The package
+# then holds their data only: Verilator's and openFPGALoader's share/, and the chip databases in share/himbaechel/,
+# where nextpnr looks (share/ above its executable, now synthgui's).
 #
 # The folder has the layout the checkout has beside build/, because synthgui resolves {root}, {prefix} and {builds}
 # from the directory above its executable (Project::repoRoot):
@@ -11,8 +18,10 @@
 #   bin/synthgui, bin/qt.conf          the GUI; qt.conf points Qt at plugins/ only
 #   lib/                               the Qt it was built against (Ubuntu 24.04's own Qt is 6.4, too old)
 #   plugins/platforms/                 xcb and offscreen (QT_QPA_PLATFORM=offscreen for headless batch runs)
-#   build-deps/...                     verilator_bin, sta, openFPGALoader, nextpnr-himbaechel and the chip databases,
+#   build-deps/...                     one program: Verilator's and openFPGALoader's share/; separate tools: also
+#                                      verilator_bin, sta, openFPGALoader, nextpnr-himbaechel and the chip databases,
 #                                      tileverilog, lvs_equiv, xc7frames2bit
+#   share/himbaechel/                  one program: the chip databases
 #   deps/prjxray-db                    the families in FAMILIES (default artix7 virtex7)
 #   xc7/, projects/, example.json
 #   README-Linux.txt                   the apt packages the tools load, and the udev rule for programming
@@ -29,8 +38,13 @@ B=build-release
 OUT=$B/synthgui-$VER-linux-x86_64
 BD=build-deps
 
-cmake -S . -B $B/build -DCMAKE_BUILD_TYPE=Release -DSYNTHGUI_VERSION="$VER" >/dev/null
+ONE=0
+if [ "${SEPARATE_TOOLS:-0}" != 1 ] && ls $BD/toolobjs/*.o >/dev/null 2>&1; then ONE=1; fi
+toolobjs=
+[ $ONE = 1 ] && toolobjs=$PWD/$BD/toolobjs
+cmake -S . -B $B/build -DCMAKE_BUILD_TYPE=Release -DSYNTHGUI_VERSION="$VER" -DSYNTHGUI_STATIC_TOOLS="$toolobjs" >/dev/null
 cmake --build $B/build --parallel "${JOBS:-$(nproc)}"
+echo "tools: $([ $ONE = 1 ] && echo "linked into synthgui ($(ls $BD/toolobjs/*.o | xargs -n1 basename | tr '\n' ' '))" || echo "separate executables")"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/lib" "$OUT/plugins/platforms"
@@ -51,17 +65,24 @@ patchelf --set-rpath '$ORIGIN/../lib' "$OUT/bin/synthgui"
 patchelf --set-rpath '$ORIGIN/../../lib' "$OUT"/plugins/platforms/*.so
 for l in "$OUT"/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$l"; done
 
-# ---- the tools with their own maintainers, as separate executables
-for b in verilator_bin sta openFPGALoader; do copy $BD/prefix/bin/$b "$OUT/$BD/prefix/bin/$b"; done
+# ---- the tools with their own maintainers: their data, and (separate tools) their executables
 copy $BD/prefix/share/verilator "$OUT/$BD/prefix/share/verilator"
 copy $BD/prefix/share/openFPGALoader "$OUT/$BD/prefix/share/openFPGALoader"
 rm -rf "$OUT/$BD/prefix/share/verilator/examples"
-copy $BD/nextpnr/nextpnr-himbaechel "$OUT/$BD/nextpnr/nextpnr-himbaechel"
-for d in $CHIPDBS; do
-    copy $BD/nextpnr/share/himbaechel/xilinx/chipdb-$d.bin "$OUT/$BD/nextpnr/share/himbaechel/xilinx/chipdb-$d.bin"
-done
-for b in tileverilog lvs_equiv; do copy $BD/fasm2netlist/$b "$OUT/$BD/fasm2netlist/$b"; done
-copy $BD/prjxray/tools/xc7frames2bit "$OUT/$BD/prjxray/tools/xc7frames2bit"
+if [ $ONE = 1 ]; then
+    rm -rf "$OUT/$BD/prefix/share/verilator/bin"    # the Perl wrappers; the flow runs verilator_bin, inside synthgui
+    for d in $CHIPDBS; do
+        copy $BD/nextpnr/share/himbaechel/xilinx/chipdb-$d.bin "$OUT/share/himbaechel/xilinx/chipdb-$d.bin"
+    done
+else
+    for b in verilator_bin sta openFPGALoader; do copy $BD/prefix/bin/$b "$OUT/$BD/prefix/bin/$b"; done
+    copy $BD/nextpnr/nextpnr-himbaechel "$OUT/$BD/nextpnr/nextpnr-himbaechel"
+    for d in $CHIPDBS; do
+        copy $BD/nextpnr/share/himbaechel/xilinx/chipdb-$d.bin "$OUT/$BD/nextpnr/share/himbaechel/xilinx/chipdb-$d.bin"
+    done
+    for b in tileverilog lvs_equiv; do copy $BD/fasm2netlist/$b "$OUT/$BD/fasm2netlist/$b"; done
+    copy $BD/prjxray/tools/xc7frames2bit "$OUT/$BD/prjxray/tools/xc7frames2bit"
+fi
 copy deps/openFPGALoader/99-openfpgaloader.rules "$OUT/99-openfpgaloader.rules"
 
 # ---- the database the tools read; the example projects without the Sonata Linux tree
@@ -81,14 +102,21 @@ mkdir -p "$OUT/share/icons"
 cp assets/icon/synthgui-{16,24,32,48,64,128,256,512}.png "$OUT/share/icons/"
 cp assets/synthgui.desktop "$OUT/share/"
 cp assets/install-desktop.sh "$OUT/"
+# ---- every program in the package: synthgui, and (separate tools) the tools'
+progs=("$OUT/bin/synthgui")
+[ $ONE = 1 ] || progs+=("$OUT/$BD"/nextpnr/nextpnr-himbaechel "$OUT/$BD"/fasm2netlist/* "$OUT/$BD"/prjxray/tools/* \
+                        "$OUT/$BD"/prefix/bin/{verilator_bin,sta,openFPGALoader})
 # no debug information in the shipped programs
-strip --strip-debug "$OUT"/bin/synthgui "$OUT"/lib/*.so* "$OUT/$BD"/nextpnr/nextpnr-himbaechel \
-    "$OUT/$BD"/fasm2netlist/* "$OUT/$BD"/prjxray/tools/* "$OUT/$BD"/prefix/bin/{verilator_bin,sta,openFPGALoader}
+strip --strip-debug "${progs[@]}" "$OUT"/lib/*.so*
+# one program: no other executable in the package
+if [ $ONE = 1 ]; then
+    others=$(find "$OUT" -type f ! -name '*.so*' ! -path "$OUT/bin/synthgui" -exec sh -c 'head -c4 "$1" | grep -q "ELF" && echo "$1"' _ {} \;)
+    if [ -n "$others" ]; then echo "programs besides bin/synthgui:" >&2; echo "$others" >&2; exit 1; fi
+fi
 
 # ---- Qt must come from lib/, nothing from build-deps/ or a home directory, and nothing may be missing
 bad=0
-for exe in "$OUT/bin/synthgui" "$OUT"/plugins/platforms/*.so "$OUT/$BD/prefix/bin/"* "$OUT/$BD/nextpnr/nextpnr-himbaechel" \
-           "$OUT/$BD/fasm2netlist/"* "$OUT/$BD/prjxray/tools/"*; do
+for exe in "${progs[@]}" "$OUT"/plugins/platforms/*.so; do
     deps=$(ldd "$exe" | grep -v " => $PWD/$OUT/")
     if echo "$deps" | grep "not found\|libQt6\|$HOME" >&2; then
         echo "  ^ in $exe" >&2

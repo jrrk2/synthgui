@@ -9,10 +9,16 @@
 #   NOTARY_KEY=AuthKey.p8 NOTARY_KEY_ID=... NOTARY_ISSUER=... scripts/package-macos.sh
 #                                                 the same with an App Store Connect API key, as CI has no keychain profile
 #   SYNTHGUI_VERSION=0.2.0 scripts/package-macos.sh
+#   SEPARATE_TOOLS=1 scripts/package-macos.sh     the third-party tools as their own executables, as before
 #
-# The tools the flow runs (verilator, nextpnr, prjxray, openFPGALoader, sta, Python and their libraries) go into
-# Contents/Resources/{build-deps,deps}, laid out as the checkout has them beside build/ (scripts/bundle-tools.py).
-# No Python is needed or shipped.
+# ONE PROGRAM, as on Windows and Linux: when scripts/tool-objects.sh has made build-deps/toolobjs/, the third-party
+# tools (Verilator, nextpnr-himbaechel, OpenSTA, openFPGALoader, xc7frames2bit, tileverilog, lvs_equiv) are linked into
+# Contents/MacOS/synthgui (SYNTHGUI_STATIC_TOOLS, tools/embedded/), the flow starts each as synthgui --tool NAME, and
+# the bundle has one executable to sign; macdeployqt brings the libraries they load (Boost, Tcl, libusb, libftdi,
+# hidapi) into Contents/Frameworks with Qt's. Their data goes into Contents/Resources/{build-deps,deps} as the checkout
+# has it beside build/, and the chip databases into Contents/share/himbaechel/, where nextpnr looks (share/ above its
+# executable, now synthgui's) -- scripts/bundle-tools.py. With separate tools it copies the executables too, with
+# their libraries relocated. No Python is needed or shipped.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 QT=${QT_PREFIX:-/opt/homebrew/opt/qt}
@@ -24,7 +30,11 @@ ID=${SIGN_ID:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Develo
 echo "signing as: $ID"
 
 rm -rf "$APP"   # macdeployqt rewrites the executable in place, so always start from a freshly linked bundle
-cmake -S . -B $B -DSYNTHGUI_BUNDLE=ON -DSYNTHGUI_VERSION="$VER" -DCMAKE_PREFIX_PATH="$QT" >/dev/null
+ONE=0
+if [ "${SEPARATE_TOOLS:-0}" != 1 ] && ls build-deps/toolobjs/*.o >/dev/null 2>&1; then ONE=1; fi
+toolobjs=
+[ $ONE = 1 ] && toolobjs=$PWD/build-deps/toolobjs
+cmake -S . -B $B -DSYNTHGUI_BUNDLE=ON -DSYNTHGUI_VERSION="$VER" -DCMAKE_PREFIX_PATH="$QT" -DSYNTHGUI_STATIC_TOOLS="$toolobjs" >/dev/null
 cmake --build $B -j"$(sysctl -n hw.ncpu)"
 "$QT/bin/macdeployqt" "$APP" >/dev/null
 # macdeployqt only ships the cocoa platform; add offscreen for headless batch runs (QT_QPA_PLATFORM=offscreen)
@@ -39,7 +49,18 @@ rm -rf $R/xc7/__pycache__ $R/xc7/*.py     # the .py files are the reference the 
 mkdir -p $R/projects && rsync -a --exclude linux --exclude '*.log' projects/ $R/projects/ && cp example.json $R/
 # the tools with their own maintainers (verilator, nextpnr, OpenSTA, prjxray, openFPGALoader, fasm2netlist) as separate
 # executables with their libraries, relocated into the bundle. The converters (tools/) are inside synthgui itself.
-python3 scripts/bundle-tools.py "$R"
+ONE_PROGRAM=$ONE python3 scripts/bundle-tools.py "$R"
+
+# one program: Contents/MacOS/synthgui is the only executable, and nothing in the bundle loads a library from the host
+if [ $ONE = 1 ]; then
+    bad=0
+    while read -r f; do
+        file -b "$f" | grep -q 'Mach-O' || continue
+        case "$f" in "$APP"/Contents/MacOS/synthgui) ;; *.dylib|*.so|*/Frameworks/*) ;; *) echo "an executable besides synthgui: $f" >&2; bad=1 ;; esac
+        if otool -L "$f" | tail -n +2 | grep -E '/opt/homebrew|/usr/local|'"$PWD" >&2; then echo "  ^ loaded by $f" >&2; bad=1; fi
+    done < <(find "$APP" -type f \( -perm -u+x -o -name '*.dylib' -o -name '*.so' \))
+    [ $bad = 0 ] || exit 1
+fi
 
 # sign inside-out: every Mach-O file first, then the bundle
 find "$APP" -type f \( -perm -u+x -o -name '*.dylib' -o -name '*.so' \) | while read -r f; do
