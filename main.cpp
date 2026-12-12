@@ -1786,6 +1786,12 @@ private:
     void runSteps(QList<Step> steps) {
         if (m_run.busy()) return;
         if (!confirmUnsaved(dirtyEditors(), "building")) return;
+        // every step of this run starts with an empty page, so a later step's page never shows the previous run's log
+        // (and still shows "waiting" if an earlier step fails)
+        for (const Step& s : steps) {
+            if (QPlainTextEdit* ed = m_logs.value(s.id)) ed->setPlainText("(waiting for the steps before it)");
+            setStepState(s.id, " " + s.label + ": waiting ", "#606060");
+        }
         m_run.run(steps);
     }
     void stepStarted(const Step& s, const QString& cmd) {
