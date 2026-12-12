@@ -110,6 +110,11 @@ if(SYNTHGUI_STATIC_TOOLS)
     list(REVERSE embedded_libs)
     list(REMOVE_DUPLICATES embedded_libs)
     list(REVERSE embedded_libs)
+    # macOS: Abseil's time zone code in xc7frames2bit calls CoreFoundation, which its own link gets from Abseil's CMake
+    # rather than the command line tool-objects.sh reads; synthgui has it through Qt's GUI libraries, synthcli does not
+    if(APPLE)
+        list(APPEND embedded_libs "-framework CoreFoundation")
+    endif()
     foreach(tt ${tool_targets})
         target_link_libraries(${tt} PRIVATE ${embedded_libs})
     endforeach()
