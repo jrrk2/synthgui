@@ -1627,20 +1627,8 @@ public:
         });
 
         if (!m_p.sources.isEmpty()) openFile(m_p.sources.last(), 0);
-        // the last run of each step, from <work>/<step>.status (exit code, seconds) or just its log
-        for (const Step& s : m_p.steps) {
-            QFile st(m_p.work + "/" + s.id + ".status");
-            const QFileInfo lf(m_p.logPath(s.id));
-            if (st.open(QIODevice::ReadOnly)) {
-                const QStringList f = QString::fromUtf8(st.readAll()).split(' ');
-                const bool ok = f.value(0).trimmed() == "0";
-                setStepState(s.id, QString(" %1: %2 (%3 s, %4) ").arg(s.label, ok ? "ok" : "FAILED", f.value(1).trimmed(), lf.lastModified().toString("dd MMM hh:mm")),
-                             ok ? "#208020" : "#c02020");
-            } else if (lf.exists()) {
-                setStepState(s.id, QString(" %1: log of %2 ").arg(s.label, lf.lastModified().toString("dd MMM hh:mm")), "#606060");
-            }
-            loadLog(s.id);
-        }
+        // the log pages start empty: a step's page shows only what it printed since this window opened (the last run's
+        // logs stay in the work directory, and the results tabs still read its outputs)
         if (!m_p.steps.isEmpty()) m_logList->setCurrentRow(0);
         refreshAll();
     }
@@ -1678,14 +1666,6 @@ public:
     }
 
 private:
-    // a step's last log, read into its page
-    void loadLog(const QString& stepId) {
-        QPlainTextEdit* ed = m_logs.value(stepId);
-        QFile f(m_p.logPath(stepId));
-        if (!ed || !f.open(QIODevice::ReadOnly)) return;
-        ed->setPlainText(QString::fromLocal8Bit(f.readAll()).right(60000));
-        ed->moveCursor(QTextCursor::End);  // where the step's result is
-    }
     // a step's state, on the status bar and on its entry in the Log tab's list
     void setStepState(const QString& stepId, const QString& text, const char* colour) {
         if (QLabel* l = m_stepStatus.value(stepId)) {
