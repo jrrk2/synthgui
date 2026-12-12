@@ -20,7 +20,7 @@ module telegraph_core #(
     output       led__2,
     output       led__3
 );
-  localparam integer CLKS_PER_BIT = CLK_HZ / BAUD;   // 1736 at 200 MHz
+  localparam integer CLKS_PER_BIT = (CLK_HZ + (BAUD >> 1)) / BAUD;   // Round to nearest; 1736 at 200 MHz, 217 at 25 MHz
   localparam integer CNT_W        = $clog2(CLKS_PER_BIT);
 
   localparam S_START = 2'd0;
