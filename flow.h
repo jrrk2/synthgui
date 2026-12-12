@@ -6,7 +6,6 @@
 #include <QProcess>
 #include <QSettings>
 #include <QStandardPaths>
-#include <QThread>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -160,28 +159,6 @@ inline int (*builtinTool(const QString& name))(int, char**) {
     return nullptr;
 }
 
-// run a built-in tool by name; its output goes to the calling thread's toolio sink
-inline int runBuiltinTool(const QString& name, const QStringList& args) {
-    const auto fn = builtinTool(name);
-    if (!fn) {
-        toolio::err("synthgui: no built-in tool '%s'\n", name.toLocal8Bit().constData());
-        return 127;
-    }
-    std::vector<QByteArray> store{name.toLocal8Bit()};
-    for (const QString& a : args) store.push_back(a.toLocal8Bit());
-    std::vector<char*> argv;
-    for (auto& s : store) argv.push_back(s.data());
-    argv.push_back(nullptr);
-    try {
-        return fn((int)store.size(), argv.data());
-    } catch (const toolio::Exit& e) {
-        return e.code;
-    } catch (const std::exception& e) {
-        toolio::err("synthgui: %s: %s\n", name.toLocal8Bit().constData(), e.what());
-        return 1;
-    }
-}
-
 // `PROGRAM --tool NAME args`: true if that is what was asked for, with the exit code in rc.  Before any Qt application
 // object exists, so the tools are quick.
 inline bool toolMain(const char* program, int argc, char** argv, int& rc) {
@@ -190,7 +167,17 @@ inline bool toolMain(const char* program, int argc, char** argv, int& rc) {
     const int targc = argc - 2;
     // a third-party tool linked in (tools/embedded/): the flow starts it so, as a process of its own
     if (const embedded::Tool* t = embedded::forProgram(targv[0])) { rc = t->main(targc, targv); return true; }
-    if (auto fn = builtinTool(targv[0])) { rc = fn(targc, targv); return true; }
+    if (auto fn = builtinTool(targv[0])) {
+        try {
+            rc = fn(targc, targv);
+        } catch (const toolio::Exit& e) {    // where the stand-alone program called exit()
+            rc = e.code;
+        } catch (const std::exception& e) {
+            fprintf(stderr, "%s: %s: %s\n", program, targv[0], e.what());
+            rc = 1;
+        }
+        return true;
+    }
     std::string linked;
     for (const embedded::Tool& t : embedded::tools()) linked += std::string(", ") + t.program;
     fprintf(stderr, "%s: no built-in tool '%s' (fasm2frames, bit2uf2, sta-prep, bram-fom, bram-init, pr-partial, pr-block-json, pin-cells, at-gen, at-decode, autotune%s)\n",
@@ -246,13 +233,7 @@ public:
     std::function<void(bool ok)> onDone;  // every step ran, or one failed
 
     explicit FlowRunner(const Project& p) : m_p(p) {}
-    ~FlowRunner() override {
-        if (m_toolThread) {            // a built-in tool is still running: let it finish
-            m_toolThread->wait();
-            delete m_toolThread;
-        }
-    }
-    bool busy() const { return m_proc || m_toolThread; }
+    bool busy() const { return m_proc; }
     // the steps of Run all: those Settings > Flow ticks (left gets the labels of the others)
     static QList<Step> runAllSteps(const Project& p, QStringList* left = nullptr) {
         QList<Step> r;
@@ -281,7 +262,7 @@ public:
     }
     void stop() {
         m_queue.clear();
-        m_pieces.clear();                      // a built-in tool in a worker thread is let finish; nothing follows it
+        m_pieces.clear();
         if (m_proc) m_proc->kill();
     }
 
@@ -295,16 +276,16 @@ private:
         const QString cmd = m_p.expand(m_cur.command);
         m_logFile.setFileName(m_p.logPath(m_cur.id));
         m_logFile.open(QIODevice::WriteOnly | QIODevice::Truncate);
-        if (onStart) onStart(m_cur, cmd);
+        if (onStart) onStart(m_cur, shownCommand(cmd));
         m_t0 = QDateTime::currentMSecsSinceEpoch();
         m_pieces = splitPieces(cmd);
+        m_cwd = m_p.work;
         // without a shell when the command allows it: then the flow needs no bash (and no MSYS) at all. Elsewhere too when
         // the third-party tools are linked in (tools/embedded/): a shell would look for their separate executables
 #ifndef Q_OS_WIN
         if (!embedded::tools().empty())
 #endif
         {
-            m_cwd = m_p.work;
             if (const QList<Piece> d = directPieces(cmd); !d.isEmpty()) m_pieces = d;
         }
         runPiece();
@@ -434,33 +415,27 @@ private:
         return "/bin/bash";
 #endif
     }
-    // a worker thread runs the tool; what it prints is posted to this thread, in order, ahead of its result
+    // a built-in tool (tools/): this program with --tool, in a process of its own like the linked-in tools, so Stop
+    // stops it and the log shows what ran
+    static QString toolName(const QString& word) { return word.mid(1).replace('_', '-'); }
     void runBuiltin(const QString& text) {
-        const QStringList words = shellWords(text);
-        const QString name = words.value(0).mid(1).replace('_', '-');
-        const QStringList args = words.mid(1);
-        struct LogSink : toolio::Sink {
-            FlowRunner* r;
-            void write(bool, const char* d, size_t n) override {
-                const QByteArray b(d, (qsizetype)n);
-                FlowRunner* run = r;
-                QMetaObject::invokeMethod(run, [run, b] { run->appendLog(b); }, Qt::QueuedConnection);
-            }
-        };
-        m_toolThread = QThread::create([this, name, args] {
-            LogSink sink;
-            sink.r = this;
-            toolio::sink = &sink;
-            const int code = runBuiltinTool(name, args);
-            toolio::sink = nullptr;
-            QMetaObject::invokeMethod(this, [this, code] {
-                m_toolThread->wait();
-                delete m_toolThread;
-                m_toolThread = nullptr;
-                pieceDone(code);
-            }, Qt::QueuedConnection);
-        });
-        m_toolThread->start();
+        QStringList args = shellWords(text);
+        args[0] = toolName(args[0]);
+        args.prepend("--tool");
+        startProcess(QCoreApplication::applicationFilePath(), args, m_cwd, toolEnvironment());
+    }
+    // the command for the log: @name (a built-in tool) as the command line that runs it, `synthgui --tool name`
+    static QString shownCommand(const QString& cmd) {
+        static const QRegularExpression at("(^|&&\\s*)@([A-Za-z][A-Za-z0-9_]*)");
+        const QString self = QFileInfo(QCoreApplication::applicationFilePath()).completeBaseName();
+        QString out;
+        qsizetype last = 0;
+        for (auto it = at.globalMatch(cmd); it.hasNext();) {
+            const auto m = it.next();
+            out += cmd.mid(last, m.capturedStart(2) - 1 - last) + self + " --tool " + toolName("@" + m.captured(2));
+            last = m.capturedEnd(2);
+        }
+        return out + cmd.mid(last);
     }
     void finishStep(int code) {
         m_logFile.close();
@@ -481,7 +456,6 @@ private:
     QList<Step> m_queue;
     Step m_cur;
     QProcess* m_proc = nullptr;
-    QThread* m_toolThread = nullptr;
     QList<Piece> m_pieces;
     QString m_cwd;  // where a step's `cd` has gone (runDirect)
     QFile m_logFile;
