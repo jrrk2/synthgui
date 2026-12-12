@@ -14,6 +14,9 @@ resolved from it (Project::repoRoot):
     deps/prjxray-db                    the database fasm2frames, tileverilog, lvs_equiv and xc7frames2bit read (FAMILIES,
                                        default artix7 virtex7)
 
+ONE_PROGRAM=1 (package-macos.sh, when the tools are linked into synthgui): no executables, only the tools' data, and the
+chip databases in DEST/../share/himbaechel/xilinx (Contents/share), where nextpnr inside Contents/MacOS/synthgui looks.
+
 Everything is copied from this checkout's build-deps/ and deps/ (scripts/build-deps.sh builds them). No file under
 /opt/homebrew is referenced afterwards. Only the macOS system libraries and the basic shell utilities are used from the host. There is no Python: the converters the flow needs (FASM to frames, UF2, the STA and block
 RAM scripts) are built into synthgui itself (`synthgui --tool NAME`, see tools/), so the bundle holds only the tools that
@@ -26,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEST = Path(sys.argv[1]).resolve()
 FAMILIES = os.environ.get("FAMILIES", "artix7 virtex7").split()
 DEVICES = os.environ.get("CHIPDBS", "xc7a50t xc7vx485t").split()
+ONE = os.environ.get("ONE_PROGRAM") == "1"
 BD = ROOT / "build-deps"
 def run(*a, **k):
     return subprocess.run(a, check=True, capture_output=True, text=True, **k).stdout
@@ -86,6 +90,7 @@ def main():
     res = DEST
     for d in ("build-deps", "deps"):     # only what this script makes; xc7/, sta/ and projects/ belong to package-macos.sh
         shutil.rmtree(res / d, ignore_errors=True)
+    shutil.rmtree(res.parent / "share", ignore_errors=True)
     res.mkdir(parents=True, exist_ok=True)
     bd, deps = res / "build-deps", res / "deps"
     libdir = bd / "lib"
@@ -95,18 +100,19 @@ def main():
     pre = BD / "prefix"
     # verilator_bin, not the Perl wrapper `verilator`: with VERILATOR_ROOT set by the project it does the same work (checked byte
     # for byte on the Sonata and VC707 designs), and the bundle then needs no Perl
-    for b in ("verilator_bin", "sta", "openFPGALoader"):
-        copy(pre / "bin" / b, bd / "prefix" / "bin" / b)
-    copy(pre / "share" / "verilator", bd / "prefix" / "share" / "verilator")
+    copy(pre / "share" / "verilator", bd / "prefix" / "share" / "verilator", skip=("examples",) + (("bin",) if ONE else ()))
     copy(pre / "share" / "openFPGALoader", bd / "prefix" / "share" / "openFPGALoader")
     npnr = BD / "nextpnr"
-    copy(npnr / "nextpnr-himbaechel", bd / "nextpnr" / "nextpnr-himbaechel")
+    chipdbs = (res.parent if ONE else bd / "nextpnr") / "share" / "himbaechel" / "xilinx"
     for d in DEVICES:
-        copy(npnr / "share" / "himbaechel" / "xilinx" / ("chipdb-%s.bin" % d),
-             bd / "nextpnr" / "share" / "himbaechel" / "xilinx" / ("chipdb-%s.bin" % d))
-    for b in ("tileverilog", "lvs_equiv"):
-        copy(BD / "fasm2netlist" / b, bd / "fasm2netlist" / b)
-    copy(BD / "prjxray" / "tools" / "xc7frames2bit", bd / "prjxray" / "tools" / "xc7frames2bit")
+        copy(npnr / "share" / "himbaechel" / "xilinx" / ("chipdb-%s.bin" % d), chipdbs / ("chipdb-%s.bin" % d))
+    if not ONE:
+        for b in ("verilator_bin", "sta", "openFPGALoader"):
+            copy(pre / "bin" / b, bd / "prefix" / "bin" / b)
+        copy(npnr / "nextpnr-himbaechel", bd / "nextpnr" / "nextpnr-himbaechel")
+        for b in ("tileverilog", "lvs_equiv"):
+            copy(BD / "fasm2netlist" / b, bd / "fasm2netlist" / b)
+        copy(BD / "prjxray" / "tools" / "xc7frames2bit", bd / "prjxray" / "tools" / "xc7frames2bit")
 
     # ---- the database the tools read
     for fam in FAMILIES:

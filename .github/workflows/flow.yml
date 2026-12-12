@@ -2,8 +2,10 @@
 # changes the source: the GUI, the built-in tools, the project files, the cell models, the tool submodules.
 #
 # The tools (verilator, nextpnr with its chip databases, fasm2netlist, prjxray's xc7frames2bit, OpenSTA) are built by
-# scripts/build-deps.sh and cached under a key made of the submodule commits and build-deps.sh, so they are rebuilt only
-# when one of those changes (an hour or two); otherwise a run takes minutes. Each project is its own job
+# scripts/build-deps.sh, turned into objects by scripts/tool-objects.sh and linked into synthgui (SYNTHGUI_STATIC_TOOLS),
+# one program as every package is; the objects and the tools' data are cached under a key made of the submodule commits,
+# build-deps.sh and tool-objects.sh, so they are rebuilt only when one of those changes (an hour or two); otherwise a run
+# takes minutes. The release workflow links the same objects into its packages. Each project is its own job
 # (scripts/ci-flow.sh), with its logs and bitstream kept as an artifact.
 #
 # The long designs (cdc6000, the Ethernet SoCs, the ROM-Linux SoCs; half an hour or more each) run weekly, or on demand: Actions, "flow", Run
@@ -86,7 +88,7 @@ jobs:
 
       - name: Cache key (submodule commits, build-deps.sh)
         id: key
-        run: echo "key=tools-v1-$(git ls-tree HEAD deps/ | sha256sum | cut -c1-16)-${{ hashFiles('scripts/build-deps.sh') }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=tools-v2-$(git ls-tree HEAD deps/ | sha256sum | cut -c1-16)-${{ hashFiles('scripts/build-deps.sh', 'scripts/tool-objects.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: Look up the tools
         id: cache
@@ -96,11 +98,9 @@ jobs:
           lookup-only: true
           path: &tools |
             build-deps/prefix
-            build-deps/nextpnr/nextpnr-himbaechel
+            !build-deps/prefix/bin
             build-deps/nextpnr/share
-            build-deps/fasm2netlist/tileverilog
-            build-deps/fasm2netlist/lvs_equiv
-            build-deps/prjxray/tools/xc7frames2bit
+            build-deps/toolobjs
 
       - name: Free disk space
         if: steps.cache.outputs.cache-hit != 'true'
@@ -116,10 +116,8 @@ jobs:
           git submodule update --init --depth 1
           # openFPGALoader only programs, which CI does not do; nothing in the flow uses the venv
           scripts/build-deps.sh verilator prjxray nextpnr fasm2netlist sta
-          rm -f build-deps/prefix/bin/*_dbg
-          strip build-deps/prefix/bin/verilator_bin build-deps/prefix/bin/sta build-deps/nextpnr/nextpnr-himbaechel \
-              build-deps/fasm2netlist/tileverilog build-deps/fasm2netlist/lvs_equiv build-deps/prjxray/tools/xc7frames2bit
-          du -sh build-deps/prefix build-deps/nextpnr/share
+          scripts/tool-objects.sh verilator nextpnr sta xc7frames2bit tileverilog lvs_equiv
+          du -sh build-deps/prefix build-deps/nextpnr/share build-deps/toolobjs
 
       - name: Save the tools
         if: steps.cache.outputs.cache-hit != 'true'
@@ -154,14 +152,12 @@ jobs:
           fail-on-cache-miss: true
           path: |
             build-deps/prefix
-            build-deps/nextpnr/nextpnr-himbaechel
+            !build-deps/prefix/bin
             build-deps/nextpnr/share
-            build-deps/fasm2netlist/tileverilog
-            build-deps/fasm2netlist/lvs_equiv
-            build-deps/prjxray/tools/xc7frames2bit
+            build-deps/toolobjs
 
       - name: Build synthgui
-        run: cmake -S . -B build -G Ninja && cmake --build build
+        run: cmake -S . -B build -G Ninja -DSYNTHGUI_STATIC_TOOLS="$PWD/build-deps/toolobjs" && cmake --build build
 
       - name: Run the flow
         run: ARTIFACTS=ci-out scripts/ci-flow.sh ${{ matrix.project }}
@@ -175,6 +171,40 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  # The Linux package as the release makes it (openFPGALoader linked in too), unpacked elsewhere and run: everything the
+  # flow needs must be in the package
+  package:
+    needs: tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    name: package (Linux)
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init --depth 1 deps/openFPGALoader deps/prjxray-db
+      - name: Install packages
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES libusb-1.0-0-dev libftdi1-dev libhidapi-dev libudev-dev patchelf
+      - name: Restore the tools
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ needs.tools.outputs.key }}
+          fail-on-cache-miss: true
+          path: |
+            build-deps/prefix
+            !build-deps/prefix/bin
+            build-deps/nextpnr/share
+            build-deps/toolobjs
+      - name: Package
+        run: |
+          scripts/build-deps.sh ofl
+          scripts/tool-objects.sh openfpgaloader
+          SYNTHGUI_VERSION=ci scripts/package-linux.sh
+      - name: Run the flow from the package
+        timeout-minutes: 20
+        run: |
+          mkdir -p "$RUNNER_TEMP/pkg" && tar -C "$RUNNER_TEMP/pkg" -xzf build-release/synthgui-ci-linux-x86_64.tar.gz
+          SYNTHGUI="$RUNNER_TEMP/pkg/synthgui-ci-linux-x86_64/bin/synthgui" WORKDIR="$RUNNER_TEMP/pkgwork" \
+              scripts/ci-flow.sh sonata_johnson vc707_calc
+
   # The release is built on macOS arm64, so the quick set runs there too, in one job (the tools are built once per set of
   # submodule commits, as above).  continue-on-error until it has been green once: it has not run on GitHub's macOS image yet.
   macos:
@@ -186,11 +216,11 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install packages
-        run: brew install qt cmake ninja boost eigen autoconf automake libtool bison flex help2man tcl-tk@8 swig libffi pkgconf googletest jq
+        run: brew install qt cmake ninja boost eigen autoconf automake libtool bison flex help2man tcl-tk@8 swig libffi pkgconf googletest jq libusb hidapi libftdi
 
       - name: Cache key (submodule commits, build-deps.sh)
         id: key
-        run: echo "key=tools-mac-v1-$(git ls-tree HEAD deps/ | shasum -a 256 | cut -c1-16)-${{ hashFiles('scripts/build-deps.sh') }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=tools-mac-v2-$(git ls-tree HEAD deps/ | shasum -a 256 | cut -c1-16)-${{ hashFiles('scripts/build-deps.sh', 'scripts/tool-objects.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore the tools
         id: cache
@@ -214,6 +244,7 @@ jobs:
         run: |
           git submodule update --init --depth 1
           scripts/build-deps.sh verilator prjxray nextpnr fasm2netlist
+          scripts/tool-objects.sh verilator nextpnr xc7frames2bit tileverilog lvs_equiv
 
       - name: Save the first four tools
         if: steps.cache.outputs.cache-hit != 'true' && steps.cache-a.outputs.cache-hit != 'true'
@@ -231,7 +262,7 @@ jobs:
           export CMAKE_PREFIX_PATH="$(brew --prefix flex)"
           git submodule update --init --depth 1 deps/OpenSTA deps/cudd
           scripts/build-deps.sh sta
-          rm -f build-deps/prefix/bin/*_dbg
+          scripts/tool-objects.sh sta
 
       # saved here, not at the end of the job: a project that fails must not throw the build away
       - name: Save the tools
@@ -241,24 +272,13 @@ jobs:
           key: ${{ steps.key.outputs.key }}
           path: *tools
 
-      # Whatever supplied them (the cache or the build), the tools must be allowed to run: macOS kills a binary whose signature does
-      # not verify ("Killed: 9", exit 137), and a runner's arrangements are not this repository's. So: no quarantine flags, and any
-      # tool whose signature does not verify gets a fresh ad-hoc one. The signature is accepted as it is, nothing is checked against
-      # a certificate; the release build (package-macos.sh) is where Developer ID signing happens, and it is not part of CI.
-      - name: Let macOS run the tools
-        run: |
-          xattr -cr build-deps 2>/dev/null || true
-          for f in build-deps/prefix/bin/* build-deps/nextpnr/nextpnr-himbaechel build-deps/fasm2netlist/tileverilog \
-                   build-deps/fasm2netlist/lvs_equiv build-deps/prjxray/tools/xc7frames2bit; do
-            [ -f "$f" ] && file -b "$f" | grep -q Mach-O || continue
-            codesign --verify "$f" 2>/dev/null || { echo "re-signing $f"; codesign --force --sign - "$f"; }
-          done
-
       - name: prjxray-db
         run: git submodule update --init --depth 1 deps/prjxray-db
 
       - name: Build synthgui
-        run: cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="$(brew --prefix qt)" && cmake --build build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="$(brew --prefix qt)" -DSYNTHGUI_STATIC_TOOLS="$PWD/build-deps/toolobjs"
+          cmake --build build
 
       - name: Run the flow
         timeout-minutes: 45
@@ -272,6 +292,23 @@ jobs:
           path: ci-out
           retention-days: 14
           if-no-files-found: ignore
+
+      # The package as the release makes it (openFPGALoader linked in too; signed ad hoc, not notarized), unpacked
+      # elsewhere and run: everything the flow needs must be inside synthgui.app
+      - name: Package
+        run: |
+          git submodule update --init --depth 1 deps/openFPGALoader
+          scripts/build-deps.sh ofl
+          scripts/tool-objects.sh openfpgaloader
+          SIGN_ID=- SYNTHGUI_VERSION=ci scripts/package-macos.sh
+          ls -la build-release/*.zip
+
+      - name: Run the flow from the package
+        timeout-minutes: 20
+        run: |
+          mkdir -p "$RUNNER_TEMP/pkg" && ditto -x -k build-release/synthgui-ci-macos-arm64.zip "$RUNNER_TEMP/pkg"
+          SYNTHGUI="$RUNNER_TEMP/pkg/synthgui.app/Contents/MacOS/synthgui" WORKDIR="$RUNNER_TEMP/pkgwork" \
+              scripts/ci-flow.sh sonata_johnson vc707_calc
 
   # Do Linux and macOS (and, when it runs the flow, Windows) produce the same bitstreams from this commit?  Independent of
   # ci/expected, which a submodule bump legitimately changes: here every platform built the same tools.  Reports only for

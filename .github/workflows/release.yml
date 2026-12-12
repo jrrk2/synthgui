@@ -8,10 +8,11 @@
 #   Linux    scripts/package-linux.sh, Ubuntu 24.04 x86-64.
 #   Windows  windows-release.yml, called as it is (built from source on windows-latest; unsigned, to be signed by hand: RELEASE-WINDOWS.md).
 #
-# The macOS and Linux tools (verilator, nextpnr with its chip databases, ...) are not rebuilt here: they come from the cache the
-# flow workflow fills, under the same key (the submodule commits and build-deps.sh). Run this on a commit whose flow run has
+# The macOS and Linux tools (verilator, nextpnr with its chip databases, ...) are not rebuilt here: their objects
+# (scripts/tool-objects.sh) and data come from the cache the flow workflow fills, under the same key (the submodule commits,
+# build-deps.sh and tool-objects.sh), and are linked into synthgui, one program as on Windows. Run this on a commit whose flow run has
 # finished green, so the release carries the tools that were tested; if the cache has no entry the job stops and says so.
-# openFPGALoader, which the flow does not need, is built here (a few minutes).
+# openFPGALoader, which the flow does not need, is built and made an object here (a few minutes).
 #
 # Repository secrets for macOS (Settings > Secrets and variables > Actions):
 #   MACOS_CERT_P12        base64 of the exported "Developer ID Application" certificate with its private key (.p12)
@@ -83,7 +84,7 @@ jobs:
 
       - name: Cache key (as the flow workflow's macOS job)
         id: key
-        run: echo "key=tools-mac-v1-$(git ls-tree HEAD deps/ | shasum -a 256 | cut -c1-16)-${{ hashFiles('scripts/build-deps.sh') }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=tools-mac-v2-$(git ls-tree HEAD deps/ | shasum -a 256 | cut -c1-16)-${{ hashFiles('scripts/build-deps.sh', 'scripts/tool-objects.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: The tools the flow built
         uses: actions/cache/restore@v4
@@ -92,16 +93,15 @@ jobs:
           fail-on-cache-miss: true      # run the flow workflow on this commit first
           path: |
             build-deps/prefix
-            build-deps/nextpnr/nextpnr-himbaechel
+            !build-deps/prefix/bin
             build-deps/nextpnr/share
-            build-deps/fasm2netlist/tileverilog
-            build-deps/fasm2netlist/lvs_equiv
-            build-deps/prjxray/tools/xc7frames2bit
+            build-deps/toolobjs
 
       - name: Build openFPGALoader, and fetch the chip databases
         run: |
           git submodule update --init --depth 1 deps/openFPGALoader deps/prjxray-db deps/prjxray
           scripts/build-deps.sh ofl
+          scripts/tool-objects.sh openfpgaloader
 
       - name: Developer ID certificate
         if: inputs.notarize
@@ -162,7 +162,7 @@ jobs:
 
       - name: Cache key (as the flow workflow's tools job)
         id: key
-        run: echo "key=tools-v1-$(git ls-tree HEAD deps/ | sha256sum | cut -c1-16)-${{ hashFiles('scripts/build-deps.sh') }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=tools-v2-$(git ls-tree HEAD deps/ | sha256sum | cut -c1-16)-${{ hashFiles('scripts/build-deps.sh', 'scripts/tool-objects.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: The tools the flow built
         uses: actions/cache/restore@v4
@@ -171,17 +171,15 @@ jobs:
           fail-on-cache-miss: true      # run the flow workflow on this commit first
           path: |
             build-deps/prefix
-            build-deps/nextpnr/nextpnr-himbaechel
+            !build-deps/prefix/bin
             build-deps/nextpnr/share
-            build-deps/fasm2netlist/tileverilog
-            build-deps/fasm2netlist/lvs_equiv
-            build-deps/prjxray/tools/xc7frames2bit
+            build-deps/toolobjs
 
       - name: Build openFPGALoader, and fetch the chip databases
         run: |
           git submodule update --init --depth 1 deps/openFPGALoader deps/prjxray-db deps/prjxray
           scripts/build-deps.sh ofl
-          strip build-deps/prefix/bin/openFPGALoader
+          scripts/tool-objects.sh openfpgaloader
 
       - name: Package
         env:

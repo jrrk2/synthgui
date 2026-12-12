@@ -55,6 +55,24 @@ msys_path() {
     printf '%s' "$1"
 }
 
+# DIR PATH: PATH made absolute against DIR, its . and .. resolved by name, as realpath -m does (macOS's has no -m)
+abspath() {
+    local p=$2 part n
+    local -a parts=()
+    case $p in /*) ;; *) p=$1/$p ;; esac
+    set -f
+    local IFS=/
+    for part in $p; do
+        case $part in
+            ''|.) ;;
+            ..) n=${#parts[@]}; [ "$n" -gt 0 ] && unset "parts[$((n - 1))]" ;;
+            *) parts+=("$part") ;;
+        esac
+    done
+    set +f
+    if [ ${#parts[@]} -gt 0 ]; then printf '/%s' "${parts[@]}"; else printf /; fi
+}
+
 # the link command of TARGET in the CMake build DIR, as "WORKDIR<TAB>COMMAND"
 cmake_link() {
     local dir=$1 target=$2 f
@@ -178,11 +196,46 @@ make_archive() {
     say "$name: $(du -h "$out/$name.a" | cut -f1) in $n inputs, $(wc -l < "$out/$name.strong") definitions renamed, libraries: ${libs[*]:-none}"
 }
 
+# macOS: NAME WORKDIR COMPILER LTO LIBS... -- ARGS...  Apple's toolchain has no objcopy, and its linker does steps 2
+# and 3 itself in a second relocatable link: -alias gives main its new name, and -exported_symbols_list keeps only the
+# listed symbols global -- NAME_main and the weak definitions (C++ inline and template code, "weak external" in nm -m),
+# for the final link to merge -- while every other global becomes private extern, which a relocatable link turns into
+# a local symbol (as it does unless -keep_private_externs).  Clang allocates registers without looking into what it
+# calls (no IPA-RA, unlike GCC on Windows), so a merged copy of a weak function built by another tool is safe to call.
+make_macho() {
+    local name=$1 wd=$2 cc=$3 lto=$4; shift 4
+    local -a libs=() args=()
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do libs+=("$1"); shift; done
+    shift
+    args=("$@")
+    # LTO bitcode is compiled to machine code by the relocatable link itself
+    (cd "$wd" && "$cc" -r -nostdlib "${args[@]}" -o "$out/$name.raw.o")
+    printf '%s\n' ${libs[@]+"${libs[@]}"} > "$out/$name.libs"
+    # the global definitions: "weak external" stay global, the rest become local
+    nm -m -g -U "$out/$name.raw.o" | awk -v w="$out/$name.weak.u" -v l="$out/$name.localize" '
+        { sym = $NF }
+        sym == "_main" { next }
+        / weak external / { print sym > w; next }
+        { print sym > l }'
+    touch "$out/$name.weak.u" "$out/$name.localize"
+    LC_ALL=C sort -u "$out/$name.weak.u" > "$out/$name.weak"
+    { cat "$out/$name.weak"; echo "_${name}_main"; } > "$out/$name.exported"
+    "$cc" -r -nostdlib "$out/$name.raw.o" -Wl,-alias,_main,"_${name}_main" \
+        -Wl,-exported_symbols_list,"$out/$name.exported" -o "$out/$name.o"
+    # the check that it worked: main under its new name, nothing of the tool's own left global but weak definitions
+    nm -m -g -U "$out/$name.o" | grep -q " _${name}_main\$" || { echo "$name: no _${name}_main in $name.o" >&2; exit 1; }
+    local strong
+    strong=$(nm -m -g -U "$out/$name.o" | grep -v ' weak external ' | grep -vc " _${name}_main\$" || true)
+    [ "$strong" = 0 ] || { echo "$name: $strong strong definitions still global in $name.o" >&2; exit 1; }
+    rm -f "$out/$name.raw.o" "$out/$name.weak.u"
+    say "$name: $(du -h "$out/$name.o" | cut -f1), $(wc -l < "$out/$name.localize") definitions local, libraries: ${libs[*]:-none}"
+}
+
 # NAME WORKDIR COMMAND: steps 1-4 above
 make_object() {
     local name=$1 wd=$2 cmd=$3
     local -a a args=() libs=()
-    local lto=0 skip=0 x
+    local lto=0 skip=0 fw=0 x
     read -ra a <<< "$cmd"
     # the compiler as a Windows path (C:\msys64\mingw64\bin\c++.exe): bash runs it by its MSYS path
     a[0]=${a[0]//\"/}
@@ -199,12 +252,17 @@ make_object() {
     for x in "${a[@]:1}"; do
         x=${x//\"/}
         if [ $skip = 1 ]; then skip=0; continue; fi
+        # macOS: -framework NAME is one library in two words
+        if [ $fw = 1 ]; then fw=0; libs+=("-framework $x"); continue; fi
         case "$x" in
             -o) skip=1 ;;
+            -framework) fw=1 ;;
             -Wl,--dependency-file=*|-Wl,--out-implib,*|-Wl,--major-image-version,*|-Wl,--subsystem,*|-static-libgcc|-static-libstdc++) ;;
+            # macOS: final-link options that a relocatable link (-r) refuses or has no use for
+            -Wl,-search_paths_first|-Wl,-headerpad_max_install_names|-Wl,-dead_strip|-Wl,-dead_strip_dylibs|-Wl,-rpath,*) ;;
             -flto*) lto=1 ;;
             -fno-fat-lto-objects) ;;
-            *.so|*.so.*|*.dylib|*.dll.a|*.lib|-l*|-pthread|-framework) libs+=("$x") ;;
+            *.so|*.so.*|*.dylib|*.tbd|*.dll.a|*.lib|-l*|-pthread) libs+=("$x") ;;
             *) args+=("$x") ;;
         esac
     done
@@ -212,10 +270,10 @@ make_object() {
     # openFPGALoader on Windows) goes into the object: synthgui's link, on another machine, has no build-deps/prefix
     local -a ldirs=() keep_libs=()
     for x in ${args[@]+"${args[@]}"}; do
-        case "$x" in -L*) ldirs+=("$(cd "$wd" && realpath -m "$(msys_path "${x#-L}")")") ;; esac
+        case "$x" in -L*) ldirs+=("$(abspath "$wd" "$(msys_path "${x#-L}")")") ;; esac
     done
     local bdreal d lib found
-    bdreal=$(realpath -m "$bd")
+    bdreal=$(abspath "$PWD" "$bd")
     # and where this checkout installs them, in case the command names them without -L
     ldirs+=("$bdreal/prefix/lib")
     for x in ${libs[@]+"${libs[@]}"}; do
@@ -232,7 +290,18 @@ make_object() {
         if [ -n "$found" ]; then args+=("$found"); else keep_libs+=("$x"); fi
     done
     libs=(${keep_libs[@]+"${keep_libs[@]}"})
+    # the -L directories outside this checkout go with the libraries, for synthgui's link to find them there too
+    # (Homebrew's /opt/homebrew/lib, which is not on macOS's default search path); not on Windows, whose libraries are
+    # in the prefix the package job unpacks
+    if [ "$win" = 0 ] && [ ${#libs[@]} -gt 0 ]; then
+        local -a dirs=()
+        for d in ${ldirs[@]+"${ldirs[@]}"}; do
+            case "$d" in "$bdreal"/*) ;; *) dirs+=("-L$d") ;; esac
+        done
+        libs=(${dirs[@]+"${dirs[@]}"} "${libs[@]}")
+    fi
     if [ "$win" = 1 ]; then make_archive "$name" "$wd" ${libs[@]+"${libs[@]}"} -- "${args[@]}"; return; fi
+    case $machine in *apple-darwin*) make_macho "$name" "$wd" "${a[0]}" "$lto" ${libs[@]+"${libs[@]}"} -- "${args[@]}"; return ;; esac
     local extra=()
     # one partition: GCC 15's partitioner fails on a relocatable LTO link (lto-partition.cc:236)
     [ $lto = 1 ] && extra=(-flto=auto -flto-partition=one -flinker-output=nolto-rel)
@@ -255,6 +324,9 @@ make_object() {
     LC_ALL=C sort -u "$out/$name.weak.u" > "$out/$name.weak"
     rm -f "$out/$name.weak.u"
     $OBJCOPY --localize-symbols="$out/$name.localize" "$out/$name.ren.o" "$out/$name.o"
+    # no debug information (KEEP_DEBUG=1 keeps it): Verilator's object is 448 MB with it and 85 MB without, nextpnr's
+    # 294 MB and 7 MB, which matters for a CI cache and a package; the code is the same
+    [ -n "${KEEP_DEBUG:-}" ] || $OBJCOPY --strip-debug "$out/$name.o"
     drop_exports "$out/$name.o"
     rm -f "$out/$name.raw.o" "$out/$name.ren.o"
     say "$name: $(du -h "$out/$name.o" | cut -f1), $(wc -l < "$out/$name.localize") definitions local, libraries: ${libs[*]:-none}"
