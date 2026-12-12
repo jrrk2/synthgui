@@ -48,6 +48,12 @@ if(SYNTHGUI_GUI)
         MACOSX_BUNDLE_ICON_FILE "synthgui.icns"
         MACOSX_BUNDLE_COPYRIGHT "Jonathan Kimmitt")
     target_link_libraries(synthgui PRIVATE Qt6::Widgets)
+    # Windows: a GUI program, so no console window opens behind it; winconsole.cpp gives --tool and --run the console
+    # of the prompt they were started from. The flow starts the tools with their output on pipes, which this keeps.
+    if(WIN32)
+        set_target_properties(synthgui PROPERTIES WIN32_EXECUTABLE TRUE)
+        target_sources(synthgui PRIVATE winconsole.cpp)
+    endif()
 endif()
 # The third-party tools linked in (tools/embedded/): a directory of scripts/tool-objects.sh's objects, usually
 # build-deps/toolobjs. Each NAME.o found is linked with the libraries its NAME.libs lists, and `synthgui --tool PROGRAM`

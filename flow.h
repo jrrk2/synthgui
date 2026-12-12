@@ -313,6 +313,11 @@ private:
         m_proc->setProcessChannelMode(QProcess::MergedChannels);
         m_proc->setWorkingDirectory(cwd);
         m_proc->setProcessEnvironment(env);
+#ifdef Q_OS_WIN
+        // CREATE_NO_WINDOW: a console program (bash, a tool not linked in) gets no console window of its own, as synthgui
+        // has none to share; its output still comes through the pipes
+        m_proc->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* a) { a->flags |= 0x08000000; });
+#endif
         connect(m_proc, &QProcess::readyRead, this, [this] { appendLog(m_proc->readAll()); });
         connect(m_proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [this](int code, QProcess::ExitStatus) {
             m_proc->deleteLater();

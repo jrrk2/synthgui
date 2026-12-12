@@ -2186,7 +2186,14 @@ private:
     FlowRunner m_run;
 };
 
+#ifdef _WIN32
+void attachParentConsole();  // winconsole.cpp
+#endif
+
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    attachParentConsole();  // a GUI program on Windows: write to the prompt it was started from, if any
+#endif
     // tools built in (tools/): run before any GUI exists, so they are quick and work headless
     int toolRc = 0;
     if (toolMain("synthgui", argc, argv, toolRc)) return toolRc;

@@ -32,14 +32,18 @@ FTDI's own serial-port driver instead, and openFPGALoader then finds no devices 
 
 To check, open a Command Prompt in this folder and run
 
-    build-deps\prefix\bin\openFPGALoader.exe --scan-usb
+    start /wait /b bin\synthgui.exe --tool openFPGALoader --scan-usb
 
 The board should be listed (the Sonata as "ft4232 ... Sonata"). Then
 
-    build-deps\prefix\bin\openFPGALoader.exe -c ft4232 --detect          (Sonata)
-    build-deps\prefix\bin\openFPGALoader.exe -c digilent --detect        (VC707)
+    start /wait /b bin\synthgui.exe --tool openFPGALoader -c ft4232 --detect          (Sonata)
+    start /wait /b bin\synthgui.exe --tool openFPGALoader -c digilent --detect        (VC707)
 
 should print the FPGA: xc7a50t for the Sonata, xc7vx485t for the VC707.
+
+openFPGALoader, like the other tools, is inside synthgui.exe. synthgui.exe is a Windows program rather than a console
+one, so it opens no console window behind itself; from a Command Prompt it writes to that prompt, and
+"start /wait /b" makes the prompt wait for it to finish (without it the output can come after the next prompt).
 
 Vivado: Xilinx's Hardware Manager uses its own Digilent/FTDI driver, so after this change it no longer sees that
 interface. To give the board back to Vivado (or to undo the change for any other reason): Device Manager, find the

@@ -16,7 +16,10 @@ described in the README (*Windows*); this file is the release procedure.
 | `xc7/`, `projects/`, `example.json` | cell models and the example projects |
 | `README-Windows.txt`, `LICENSE` | running it, the WinUSB driver step for JTAG, and the GPL-3.0 |
 
-`synthgui.exe` is the only executable. The third-party tools are linked into it (*One program*, below), and the flow
+`synthgui.exe` is the only executable. It is a Windows GUI program (`WIN32_EXECUTABLE`), so no console window
+opens behind it; started from a Command Prompt for `--tool` or `--run`, it writes to that prompt's console
+(`winconsole.cpp`), and `start /wait /b bin\synthgui.exe ...` makes the prompt wait for it and keep its exit code. The flow
+starts the tools with their output on pipes, which is left alone. The third-party tools are linked into it (*One program*, below), and the flow
 starts each as `synthgui.exe --tool NAME`, a process of its own, as it started the separate executables before. synthgui
 runs the step commands itself (`directPieces` in `main.cpp`), so no shell is needed.
 
@@ -91,7 +94,8 @@ Download the run's artifact (`gh run download RUN --repo jrrk2/synthgui --name s
 folder, and with neither MSYS2 nor bash available (for example `PATH` set to `C:\Windows\System32;C:\Windows` and
 `MSYS2_ROOT` pointing at a folder that does not exist, so synthgui cannot add `C:\msys64\mingw64\bin`):
 
-- Start `bin\synthgui.exe` once, and each tool in it once (`bin\synthgui.exe --tool nextpnr-himbaechel --version`,
+- Start `bin\synthgui.exe` once (no console window may open behind it), and each tool in it once, prefixed with
+  `start /wait /b` in a Command Prompt (`bin\synthgui.exe --tool nextpnr-himbaechel --version`,
   likewise `verilator_bin --version`, `sta -version`, `openFPGALoader --Version`, `xc7frames2bit --help`, `tileverilog`,
   `lvs_equiv`). On a PC with Smart App Control on, any refusal shows in the event log
   *Microsoft-Windows-CodeIntegrity/Operational* (event 3077).
