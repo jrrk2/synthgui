@@ -54,8 +54,10 @@ linked without jemalloc, which would have replaced the whole program's malloc.
 ## Making a release (GitHub Actions)
 
 `.github/workflows/windows-release.yml` builds everything from source on GitHub-hosted **Linux** runners with the
-MinGW-w64 cross compiler (`scripts/cross-windows.sh`): no MSYS2 and no Windows runner. Nothing built is cached between
-runs; the libraries come from their release sources, checked against the SHA-256s in the script:
+MinGW-w64 cross compiler (`scripts/cross-windows.sh`): no MSYS2 and no Windows runner. The libraries come from their
+release sources, checked against the SHA-256s in the script. The libraries and each tool job's archives are cached
+(keyed by `cross-windows.sh`, `tool-objects.sh` and the submodule commits each uses), so a release that changes none of
+them only builds synthgui.exe and packages it; *Run workflow* with *rebuild* ticked builds everything again:
 
 | Job | Builds |
 | --- | --- |

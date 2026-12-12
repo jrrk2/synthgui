@@ -8,8 +8,12 @@
 # The zip is unsigned: it is signed by hand afterwards (RELEASE-WINDOWS.md, Signing), as a Certum certificate's key
 # stays in Certum's cloud and cannot be used from a runner.
 #
-# Nothing built is cached between runs: every binary in the zip comes from this run, the libraries (Boost, Qt, Tcl,
-# zlib, libusb, hidapi, libftdi) from their release sources, checked against their SHA-256 in the script.
+# The libraries (Boost, Qt, Tcl, zlib, libusb, hidapi, libftdi, from their release sources, checked against their
+# SHA-256 in the script) and each tool job's archives are cached, so a release with none of them changed only builds
+# synthgui and packages it (minutes, not two hours). The keys:
+#   libraries  scripts/cross-windows.sh (the versions, the checksums, the compiler flags) and deps/cudd, deps/fasm2netlist
+#   tools      the libraries' key, scripts/tool-objects.sh and the job's own submodule commits
+# A run of the workflow by hand with "rebuild" ticked ignores the caches (and replaces them).
 #
 # One program, statically linked: Qt, the C++ runtime and every tool (Verilator, nextpnr-himbaechel, OpenSTA,
 # openFPGALoader, xc7frames2bit, tileverilog, lvs_equiv) are inside bin/synthgui.exe, which loads only Windows' own
@@ -22,6 +26,11 @@ name: Windows release
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild:
+        description: 'build the libraries and tools again, not from the cache'
+        type: boolean
+        default: false
   workflow_call:            # the release workflow (release.yml) runs this for its Windows zip
   push:
     tags: ['v*-windows']
@@ -39,12 +48,25 @@ jobs:
   libs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      key: ${{ steps.key.outputs.key }}
     steps:
       - uses: actions/checkout@v4
-      - run: git submodule update --init --depth 1 deps/cudd deps/fasm2netlist
-      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends $APT_PACKAGES
-      - run: scripts/cross-windows.sh libs
-      - run: tar -C build-cross -cf xlibs.tar prefix host qt-host-path
+      - id: key
+        run: echo "key=xlibs-v1-$(git ls-tree HEAD deps/cudd deps/fasm2netlist | sha256sum | cut -c1-16)-${{ hashFiles('scripts/cross-windows.sh') }}" >> "$GITHUB_OUTPUT"
+      - id: cache
+        if: ${{ !inputs.rebuild }}
+        uses: actions/cache/restore@v4
+        with: { path: xlibs.tar, key: '${{ steps.key.outputs.key }}' }
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: git submodule update --init --depth 1 deps/cudd deps/fasm2netlist
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends $APT_PACKAGES
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/cross-windows.sh libs && tar -C build-cross -cf xlibs.tar prefix host qt-host-path
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with: { path: xlibs.tar, key: '${{ steps.key.outputs.key }}' }
       - uses: actions/upload-artifact@v4
         with: { name: xlibs, path: xlibs.tar, if-no-files-found: error, compression-level: 1 }
 
@@ -73,14 +95,30 @@ jobs:
             keep: prefix/share/openFPGALoader
     steps:
       - uses: actions/checkout@v4
-      - run: git submodule update --init --depth 1 ${{ matrix.submodules }}
-      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends $APT_PACKAGES
-      - uses: actions/download-artifact@v4
+      - id: key
+        run: echo "key=xtools-${{ matrix.name }}-v1-$(git ls-tree HEAD ${{ matrix.submodules }} | sha256sum | cut -c1-16)-${{ hashFiles('scripts/tool-objects.sh') }}-${{ needs.libs.outputs.key }}" >> "$GITHUB_OUTPUT"
+      - id: cache
+        if: ${{ !inputs.rebuild }}
+        uses: actions/cache/restore@v4
+        with: { path: 'tools-${{ matrix.name }}.tar', key: '${{ steps.key.outputs.key }}' }
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: git submodule update --init --depth 1 ${{ matrix.submodules }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends $APT_PACKAGES
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
         with: { name: xlibs }
-      - run: mkdir -p build-cross && tar -C build-cross -xf xlibs.tar && rm xlibs.tar
-      - run: scripts/cross-windows.sh ${{ matrix.steps }}
-      - run: TOOLOBJS="${{ matrix.toolobjs }}" scripts/cross-windows.sh toolobjs
-      - run: tar -C build-cross -cf tools-${{ matrix.name }}.tar build-deps/toolobjs ${{ matrix.keep }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: mkdir -p build-cross && tar -C build-cross -xf xlibs.tar && rm xlibs.tar
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/cross-windows.sh ${{ matrix.steps }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: TOOLOBJS="${{ matrix.toolobjs }}" scripts/cross-windows.sh toolobjs
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: tar -C build-cross -cf tools-${{ matrix.name }}.tar build-deps/toolobjs ${{ matrix.keep }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with: { path: 'tools-${{ matrix.name }}.tar', key: '${{ steps.key.outputs.key }}' }
       - uses: actions/upload-artifact@v4
         with: { name: 'tools-${{ matrix.name }}', path: 'tools-${{ matrix.name }}.tar', if-no-files-found: error, compression-level: 1 }
 

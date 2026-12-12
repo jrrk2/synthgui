@@ -6,7 +6,7 @@
 #   macOS    built on macos-15 arm64, signed with a Developer ID Application certificate (hardened runtime), notarized with
 #            Apple's notary service and stapled (scripts/package-macos.sh).
 #   Linux    scripts/package-linux.sh, Ubuntu 24.04 x86-64.
-#   Windows  windows-release.yml, called as it is (built from source on windows-latest; unsigned, to be signed by hand: RELEASE-WINDOWS.md).
+#   Windows  windows-release.yml, called as it is (cross-built on Linux, libraries and tools cached; unsigned, to be signed by hand: RELEASE-WINDOWS.md).
 #
 # The macOS and Linux tools (verilator, nextpnr with its chip databases, ...) are not rebuilt here: their objects
 # (scripts/tool-objects.sh) and data come from the cache the flow workflow fills, under the same key (the submodule commits,
@@ -35,7 +35,7 @@ on:
         type: boolean
         default: true
       windows:
-        description: 'also build Windows (about two hours; nothing is cached)'
+        description: 'also build Windows (minutes from the cache; about two hours when the libraries change)'
         type: boolean
         default: true
 
