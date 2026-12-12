@@ -276,18 +276,19 @@ private:
         const QString cmd = m_p.expand(m_cur.command);
         m_logFile.setFileName(m_p.logPath(m_cur.id));
         m_logFile.open(QIODevice::WriteOnly | QIODevice::Truncate);
-        if (onStart) onStart(m_cur, shownCommand(cmd));
-        m_t0 = QDateTime::currentMSecsSinceEpoch();
         m_pieces = splitPieces(cmd);
         m_cwd = m_p.work;
+        bool direct = false;
         // without a shell when the command allows it: then the flow needs no bash (and no MSYS) at all. Elsewhere too when
         // the third-party tools are linked in (tools/embedded/): a shell would look for their separate executables
 #ifndef Q_OS_WIN
         if (!embedded::tools().empty())
 #endif
         {
-            if (const QList<Piece> d = directPieces(cmd); !d.isEmpty()) m_pieces = d;
+            if (const QList<Piece> d = directPieces(cmd); !d.isEmpty()) m_pieces = d, direct = true;
         }
+        if (onStart) onStart(m_cur, shownCommand(cmd, direct));
+        m_t0 = QDateTime::currentMSecsSinceEpoch();
         runPiece();
     }
     void appendLog(const QByteArray& b) {
@@ -424,18 +425,21 @@ private:
         args.prepend("--tool");
         startProcess(QCoreApplication::applicationFilePath(), args, m_cwd, toolEnvironment());
     }
-    // the command for the log: @name (a built-in tool) as the command line that runs it, `synthgui --tool name`
-    static QString shownCommand(const QString& cmd) {
-        static const QRegularExpression at("(^|&&\\s*)@([A-Za-z][A-Za-z0-9_]*)");
+    // the command for the log as it runs: a built-in tool (@name) and, when the step runs without a shell, a linked-in
+    // tool (tools/embedded/: its path in build-deps does not exist) as `synthgui --tool NAME`
+    static QString shownCommand(const QString& cmd, bool direct) {
+        static const QRegularExpression lead("^(\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)(\\S+)");
         const QString self = QFileInfo(QCoreApplication::applicationFilePath()).completeBaseName();
-        QString out;
-        qsizetype last = 0;
-        for (auto it = at.globalMatch(cmd); it.hasNext();) {
-            const auto m = it.next();
-            out += cmd.mid(last, m.capturedStart(2) - 1 - last) + self + " --tool " + toolName("@" + m.captured(2));
-            last = m.capturedEnd(2);
+        QStringList out;
+        for (const QString& seg : andSegments(cmd)) {
+            const QRegularExpressionMatch m = lead.match(seg);
+            QString tool;
+            if (m.hasMatch() && isBuiltin(m.captured(2))) tool = toolName(m.captured(2));
+            else if (m.hasMatch() && direct)
+                if (const embedded::Tool* t = embedded::forProgram(m.captured(2).toStdString())) tool = QString::fromUtf8(t->program);
+            out << (tool.isEmpty() ? seg : seg.left(m.capturedStart(2)) + self + " --tool " + tool + seg.mid(m.capturedEnd(2)));
         }
-        return out + cmd.mid(last);
+        return out.join("&&");
     }
     void finishStep(int code) {
         m_logFile.close();
