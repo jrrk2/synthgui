@@ -323,13 +323,18 @@ the run yet: it has not been through a GitHub runner.
 
 ### Linux package
 
+    scripts/qt-linux.sh                         # once: Qt 6.10 static, into build-deps/qt6 (about 5 minutes)
     scripts/package-linux.sh                    # build-release/synthgui-VERSION-linux-x86_64{/,.tar.gz}
 
-makes a folder for Ubuntu 24.04 with the tools, the chip databases and the prjxray-db families (`FAMILIES`) inside,
-and the Qt synthgui was built against in `lib/` and `plugins/` (`bin/qt.conf` keeps the system's Qt plugins out;
-Ubuntu 24.04's own Qt is 6.4). The other libraries are Ubuntu's, installed with apt as `README-Linux.txt`
-(`scripts/README-Linux.txt`) lists, along with the udev rule openFPGALoader needs. On other distributions build from
-source as above.
+makes a folder with one program, `bin/synthgui`, and the tools' data, the chip databases and the prjxray-db families
+(`FAMILIES`). Everything is linked in that can be (`SYNTHGUI_STATIC_LIBS`): the static Qt, and the static archives of the
+tools' libraries (Boost, Tcl, libusb, libftdi, zlib and the compression libraries from Ubuntu's -dev packages; hidapi,
+which Ubuntu has no archive of, built by `scripts/build-deps.sh ofl`), and the C++ runtime. It loads only the C library,
+libudev and the X11 libraries Qt draws with, and the script fails if it needs anything else, so a package built on Ubuntu
+24.04 runs on 26.04 and Debian 13 as well (CI runs it in containers of each). Qt's static build needs the -dev packages
+of those X11 libraries: `STATIC_PACKAGES` in `.github/workflows/flow.yml` lists them. Without `build-deps/qt6` the
+script copies the system's shared Qt into `lib/` and `plugins/` as before. `README-Linux.txt`
+(`scripts/README-Linux.txt`) lists the runtime packages and the udev rule openFPGALoader needs.
 
 ### Windows
 

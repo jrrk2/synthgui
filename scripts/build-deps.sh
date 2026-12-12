@@ -121,8 +121,10 @@ sta() {
     # from it ("two or more sections for .gnu.lto_..."). RelWithDebInfo with Release's flags is the same code without it.
     local build_type=Release
     if [ "$mingw" ]; then build_type=RelWithDebInfo; win+=(-DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O3 -DNDEBUG" -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O3 -DNDEBUG"); fi
+    # No tclreadline: it is for typing at sta's own prompt, which the flow never shows, and it comes only as a shared
+    # library whose version changes between distributions (the Linux package links the rest of sta's libraries in)
     cmake -S "$deps/OpenSTA" -B "$out/OpenSTA" -DCMAKE_BUILD_TYPE=$build_type -DCMAKE_INSTALL_PREFIX="$prefix" -DCUDD_DIR="$prefix" \
-        ${win[@]+"${win[@]}"} \
+        -DUSE_TCL_READLINE=OFF ${win[@]+"${win[@]}"} \
         ${tcl:+-DTCL_LIBRARY="$tcl/lib/libtcl8.6.dylib" -DTCL_HEADER="$tcl/include/tcl-tk/tcl.h"}
     cmake --build "$out/OpenSTA" --parallel "$jobs"
     cmake --install "$out/OpenSTA"
@@ -153,9 +155,23 @@ usblibs() {
     cmake --build "$out/libftdi" --parallel "$jobs" && cmake --install "$out/libftdi"
 }
 
+# Linux: hidapi as a static archive, which Ubuntu does not package; the package links it into synthgui
+# (SYNTHGUI_STATIC_LIBS finds it in build-deps/prefix/lib). libusb and libftdi have Ubuntu's archives.
+hidapi_static() {
+    say hidapi, static
+    local src=$out/src
+    mkdir -p "$src"
+    [ -d "$src/hidapi" ] || git -c advice.detachedHead=false clone -q --depth 1 -b hidapi-0.14.0 https://github.com/libusb/hidapi.git "$src/hidapi"
+    cmake -S "$src/hidapi" -B "$out/hidapi" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_SHARED_LIBS=OFF -DHIDAPI_BUILD_HIDTEST=OFF -DHIDAPI_WITH_HIDRAW=OFF \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON > /dev/null 2>&1
+    cmake --build "$out/hidapi" --parallel "$jobs" > /dev/null && cmake --install "$out/hidapi" > /dev/null
+}
+
 ofl() {
     say openFPGALoader
     local win=()
+    if [ "$(uname -s)" = Linux ] && [ ! -f "$prefix/lib/libhidapi-libusb.a" ]; then hidapi_static; fi
     if [ "$mingw" ]; then
         [ -f "$prefix/lib/libftdi1.a" ] || usblibs
         export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}"

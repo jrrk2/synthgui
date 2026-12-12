@@ -1,6 +1,6 @@
 #!/bin/bash
-# Put synthgui, its Qt and the tools the flow runs into one folder, and make a tarball of it. For Ubuntu 24.04 (x86-64);
-# elsewhere build from source (README.md). Run after scripts/build-deps.sh. Output goes to build-release/.
+# Put synthgui and the tools the flow runs into one folder, and make a tarball of it, for x86-64 Linux. Run after
+# scripts/build-deps.sh, and scripts/qt-linux.sh for a static Qt. Output goes to build-release/.
 #
 #   scripts/package-linux.sh
 #   FAMILIES="artix7 virtex7 kintex7" CHIPDBS="xc7a50t xc7vx485t" SYNTHGUI_VERSION=0.2.0 scripts/package-linux.sh
@@ -15,19 +15,23 @@
 # The folder has the layout the checkout has beside build/, because synthgui resolves {root}, {prefix} and {builds}
 # from the directory above its executable (Project::repoRoot):
 #
-#   bin/synthgui, bin/qt.conf          the GUI; qt.conf points Qt at plugins/ only
-#   lib/                               the Qt it was built against (Ubuntu 24.04's own Qt is 6.4, too old)
-#   plugins/platforms/                 xcb and offscreen (QT_QPA_PLATFORM=offscreen for headless batch runs)
-#   build-deps/...                     one program: Verilator's and openFPGALoader's share/; separate tools: also
+#   bin/synthgui                       the GUI, with Qt linked in (static Qt from build-deps/qt6: its xcb and
+#                                      offscreen plugins too; QT_QPA_PLATFORM=offscreen for headless batch runs)
+#   lib/, plugins/, bin/qt.conf        only without build-deps/qt6: the system's shared Qt, copied
+#   build-deps/...                     one program: Verilator's and openFPGALoader's share/, Tcl's script library
+#                                      (prefix/lib/tcl8.6, for sta); separate tools: also
 #                                      verilator_bin, sta, openFPGALoader, nextpnr-himbaechel and the chip databases,
 #                                      tileverilog, lvs_equiv, xc7frames2bit
 #   share/himbaechel/                  one program: the chip databases
 #   deps/prjxray-db                    the families in FAMILIES (default artix7 virtex7)
 #   xc7/, projects/, example.json
-#   README-Linux.txt                   the apt packages the tools load, and the udev rule for programming
+#   README-Linux.txt                   the X11 libraries Qt loads, and the udev rule for programming
 #
-# Only Qt is bundled; the other libraries (Boost, Tcl, libusb, libftdi, the X11 ones Qt's xcb plugin loads) are
-# Ubuntu 24.04's, installed with apt as README-Linux.txt says.
+# STATIC WHERE POSSIBLE (SYNTHGUI_STATIC_LIBS, CMakeLists.txt): Qt, Boost, Tcl, libusb, libftdi, hidapi, zlib, the
+# compression libraries and the C++ runtime are linked into bin/synthgui from static archives. What it loads from the
+# system is the C library, libudev and what Qt's xcb plugin needs (libxcb and its extensions, libX11, libxkbcommon,
+# fontconfig, FreeType), under names that have not changed for years; the check at the end fails on anything else, so
+# one package runs on Ubuntu 24.04, 26.04 and their neighbours.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Linux ] || { echo "run this on Linux" >&2; exit 1; }
@@ -42,20 +46,27 @@ ONE=0
 if [ "${SEPARATE_TOOLS:-0}" != 1 ] && ls $BD/toolobjs/*.o >/dev/null 2>&1; then ONE=1; fi
 toolobjs=
 [ $ONE = 1 ] && toolobjs=$PWD/$BD/toolobjs
-cmake -S . -B $B/build -DCMAKE_BUILD_TYPE=Release -DSYNTHGUI_VERSION="$VER" -DSYNTHGUI_STATIC_TOOLS="$toolobjs" >/dev/null
+QT6=$PWD/$BD/qt6
+STATICQT=0
+[ -f "$QT6/lib/cmake/Qt6/Qt6Config.cmake" ] && STATICQT=1
+cmake -S . -B $B/build -DCMAKE_BUILD_TYPE=Release -DSYNTHGUI_VERSION="$VER" -DSYNTHGUI_STATIC_TOOLS="$toolobjs" \
+    -DSYNTHGUI_STATIC_LIBS=ON $([ $STATICQT = 1 ] && echo "-DCMAKE_PREFIX_PATH=$QT6") | grep -E 'statically|left shared' || true
 cmake --build $B/build --parallel "${JOBS:-$(nproc)}"
+echo "Qt: $([ $STATICQT = 1 ] && echo "static, from $QT6" || echo "the system's, copied to lib/")"
 echo "tools: $([ $ONE = 1 ] && echo "linked into synthgui ($(ls $BD/toolobjs/*.o | xargs -n1 basename | tr '\n' ' '))" || echo "separate executables")"
 
 rm -rf "$OUT"
-mkdir -p "$OUT/bin" "$OUT/lib" "$OUT/plugins/platforms"
+mkdir -p "$OUT/bin"
 copy() {  # copy SRC DST, creating DST's directory
     [ -e "$1" ] || { echo "missing: $1 (scripts/build-deps.sh builds it)" >&2; exit 1; }
     mkdir -p "$(dirname "$2")"
     cp -R "$1" "$2"
 }
 
-# ---- synthgui and Qt: the Qt libraries it and the two platform plugins load go to lib/
+# ---- synthgui, and (shared Qt only) the Qt libraries it and the two platform plugins load, in lib/
 cp $B/build/synthgui "$OUT/bin/"
+if [ $STATICQT = 0 ]; then
+mkdir -p "$OUT/lib" "$OUT/plugins/platforms"
 QTPLUGINS=$(qtpaths6 --query QT_INSTALL_PLUGINS)
 cp "$QTPLUGINS"/platforms/{libqxcb,libqoffscreen}.so "$OUT/plugins/platforms/"
 printf '[Paths]\nPrefix = ..\nPlugins = plugins\n' > "$OUT/bin/qt.conf"
@@ -64,11 +75,16 @@ for l in $(qtlibs "$OUT/bin/synthgui" "$OUT"/plugins/platforms/*.so); do cp -L "
 patchelf --set-rpath '$ORIGIN/../lib' "$OUT/bin/synthgui"
 patchelf --set-rpath '$ORIGIN/../../lib' "$OUT"/plugins/platforms/*.so
 for l in "$OUT"/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$l"; done
+fi
 
 # ---- the tools with their own maintainers: their data, and (separate tools) their executables
 copy $BD/prefix/share/verilator "$OUT/$BD/prefix/share/verilator"
 copy $BD/prefix/share/openFPGALoader "$OUT/$BD/prefix/share/openFPGALoader"
 rm -rf "$OUT/$BD/prefix/share/verilator/examples"
+# Tcl's script library (init.tcl and the rest): Tcl is linked in, and sta finds these through TCL_LIBRARY, which the
+# flow sets to build-deps/prefix/lib/tcl8.6 (flow.h), so the system needs no Tcl
+tcllib=$(echo 'puts [info library]' | tclsh8.6)
+copy "$tcllib" "$OUT/$BD/prefix/lib/tcl8.6"
 if [ $ONE = 1 ]; then
     rm -rf "$OUT/$BD/prefix/share/verilator/bin"    # the Perl wrappers; the flow runs verilator_bin, inside synthgui
     for d in $CHIPDBS; do
@@ -107,22 +123,31 @@ progs=("$OUT/bin/synthgui")
 [ $ONE = 1 ] || progs+=("$OUT/$BD"/nextpnr/nextpnr-himbaechel "$OUT/$BD"/fasm2netlist/* "$OUT/$BD"/prjxray/tools/* \
                         "$OUT/$BD"/prefix/bin/{verilator_bin,sta,openFPGALoader})
 # no debug information in the shipped programs
-strip --strip-debug "${progs[@]}" "$OUT"/lib/*.so*
+strip --strip-debug "${progs[@]}" $(ls "$OUT"/lib/*.so* 2>/dev/null)
 # one program: no other executable in the package
 if [ $ONE = 1 ]; then
     others=$(find "$OUT" -type f ! -name '*.so*' ! -path "$OUT/bin/synthgui" -exec sh -c 'head -c4 "$1" | grep -q "ELF" && echo "$1"' _ {} \;)
     if [ -n "$others" ]; then echo "programs besides bin/synthgui:" >&2; echo "$others" >&2; exit 1; fi
 fi
 
-# ---- Qt must come from lib/, nothing from build-deps/ or a home directory, and nothing may be missing
+# ---- Qt must come from lib/ (or be linked in), nothing from build-deps/ or a home directory, and nothing may be missing
 bad=0
-for exe in "${progs[@]}" "$OUT"/plugins/platforms/*.so; do
+for exe in "${progs[@]}" $(ls "$OUT"/plugins/platforms/*.so 2>/dev/null); do
     deps=$(ldd "$exe" | grep -v " => $PWD/$OUT/")
     if echo "$deps" | grep "not found\|libQt6\|$HOME" >&2; then
         echo "  ^ in $exe" >&2
         bad=1
     fi
 done
+# ---- static Qt: synthgui may load only these from the system (names every desktop distribution has had for years)
+if [ $STATICQT = 1 ]; then
+    allowed='^(libc|libm|libdl|libpthread|librt|ld-linux-x86-64|libudev|libxcb[a-z0-9-]*|libX11|libX11-xcb|libXau|libXdmcp|libxkbcommon|libxkbcommon-x11|libfontconfig|libfreetype)\.so'
+    for exe in "${progs[@]}"; do
+        extra=$(readelf -d "$exe" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | grep -Ev "$allowed" || true)
+        if [ -n "$extra" ]; then echo "$exe needs libraries a distribution may not have:" $extra >&2; bad=1; fi
+    done
+    echo "loads from the system: $(readelf -d "$OUT/bin/synthgui" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | tr '\n' ' ')"
+fi
 echo "$OUT: $(du -sm "$OUT" | cut -f1) MB"
 [ $bad = 0 ] || exit 1
 

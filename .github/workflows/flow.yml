@@ -28,6 +28,8 @@ on:
       - deps/**
       - scripts/build-deps.sh
       - scripts/ci-flow.sh
+      - scripts/package-linux.sh
+      - scripts/qt-linux.sh
       - ci/**
       - .github/workflows/flow.yml
   pull_request:
@@ -53,8 +55,15 @@ env:
   APT_PACKAGES: >-
     build-essential cmake ninja-build ccache autoconf automake libtool bison flex libfl-dev help2man perl python3
     zlib1g-dev libboost-program-options-dev libboost-iostreams-dev libboost-thread-dev libboost-filesystem-dev
-    libboost-system-dev libeigen3-dev tcl-dev tcl-tclreadline libreadline-dev swig libgtest-dev libjemalloc-dev
+    libboost-system-dev libeigen3-dev tcl-dev libreadline-dev swig libgtest-dev libjemalloc-dev
     qt6-base-dev libgl-dev jq
+  # scripts/qt-linux.sh's static Qt: the -dev packages of what its xcb plugin loads; and the static archives the Linux
+  # package links in besides Ubuntu's (SYNTHGUI_STATIC_LIBS)
+  STATIC_PACKAGES: >-
+    libx11-dev libx11-xcb-dev libxcb1-dev libxcb-cursor-dev libxcb-icccm4-dev libxcb-image0-dev libxcb-keysyms1-dev
+    libxcb-randr0-dev libxcb-render-util0-dev libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev
+    libxcb-xinput-dev libxcb-xkb-dev libxcb-util-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev
+    libfreetype-dev libbz2-dev liblzma-dev libzstd-dev libusb-1.0-0-dev libftdi1-dev libhidapi-dev libudev-dev patchelf
   QUICK: >-
     sonata_johnson sonata_telegraph sonata_lcd sonata_bramtest sonata_hyperram
     johnson counter vc707_calc vc707_bramtest vc707_ledtest vc707_flashprobe vc707_bpi_bridge vc707_routethru
@@ -171,8 +180,9 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # The Linux package as the release makes it (openFPGALoader linked in too), unpacked elsewhere and run: everything the
-  # flow needs must be in the package
+  # The Linux package as the release makes it (openFPGALoader linked in too, static Qt and libraries), unpacked elsewhere
+  # and run: everything the flow needs must be in the package. Then the same in bare containers of other distributions,
+  # with only the X11 libraries README-Linux.txt lists: the package must not depend on the release it was built on.
   package:
     needs: tools
     runs-on: ubuntu-24.04
@@ -182,7 +192,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: git submodule update --init --depth 1 deps/openFPGALoader deps/prjxray-db
       - name: Install packages
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES libusb-1.0-0-dev libftdi1-dev libhidapi-dev libudev-dev patchelf
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES $STATIC_PACKAGES
       - name: Restore the tools
         uses: actions/cache/restore@v4
         with:
@@ -193,6 +203,21 @@ jobs:
             !build-deps/prefix/bin
             build-deps/nextpnr/share
             build-deps/toolobjs
+      - name: Static Qt (scripts/qt-linux.sh), cached
+        id: qt
+        uses: actions/cache/restore@v4
+        with:
+          key: qt6-static-ubuntu24.04-${{ hashFiles('scripts/qt-linux.sh') }}
+          path: build-deps/qt6
+      - name: Build static Qt
+        if: steps.qt.outputs.cache-hit != 'true'
+        run: scripts/qt-linux.sh
+      - name: Save static Qt
+        if: steps.qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: qt6-static-ubuntu24.04-${{ hashFiles('scripts/qt-linux.sh') }}
+          path: build-deps/qt6
       - name: Package
         run: |
           scripts/build-deps.sh ofl
@@ -204,6 +229,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pkg" && tar -C "$RUNNER_TEMP/pkg" -xzf build-release/synthgui-ci-linux-x86_64.tar.gz
           SYNTHGUI="$RUNNER_TEMP/pkg/synthgui-ci-linux-x86_64/bin/synthgui" WORKDIR="$RUNNER_TEMP/pkgwork" \
               scripts/ci-flow.sh sonata_johnson vc707_calc
+      - name: Run it on other distributions
+        timeout-minutes: 20
+        run: |
+          for img in ubuntu:24.04 ubuntu:26.04 debian:13; do
+            echo "::group::$img"
+            docker run --rm -v "$RUNNER_TEMP/pkg/synthgui-ci-linux-x86_64:/pkg:ro" "$img" bash -c '
+              set -e
+              apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                $(sed -n "s/^RUNTIME: //p" /pkg/README-Linux.txt) > /dev/null
+              QT_QPA_PLATFORM=offscreen /pkg/bin/synthgui --project /pkg/projects/sonata_telegraph.json --run all
+              for s in synth pnr sta lvs bit uf2; do printf "%s %s\n" $s "$(cat ~/synthgui-work/sonata_telegraph/$s.status)"; grep -q "^0 " ~/synthgui-work/sonata_telegraph/$s.status; done
+              test -s ~/synthgui-work/sonata_telegraph/top.bit'
+            echo "::endgroup::"
+          done
 
   # The release is built on macOS arm64, so the quick set runs there too, in one job (the tools are built once per set of
   # submodule commits, as above).  continue-on-error until it has been green once: it has not run on GitHub's macOS image yet.
