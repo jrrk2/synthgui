@@ -51,14 +51,21 @@ if(SYNTHGUI_GUI)
 endif()
 # The third-party tools linked in (tools/embedded/): a directory of scripts/tool-objects.sh's objects, usually
 # build-deps/toolobjs. Each NAME.o found is linked with the libraries its NAME.libs lists, and `synthgui --tool PROGRAM`
-# runs it; the flow then starts those tools as synthgui itself, so a package is one program to sign. Empty: none.
-set(SYNTHGUI_STATIC_TOOLS "" CACHE PATH "scripts/tool-objects.sh's output directory: link the third-party tools into synthgui")
-if(SYNTHGUI_STATIC_TOOLS AND SYNTHGUI_GUI)
+# runs it; the flow then starts those tools as synthgui itself, so a package is one program to sign. synthcli gets the
+# same, so it runs a project the way synthgui does. Empty: none.
+set(SYNTHGUI_STATIC_TOOLS "" CACHE PATH "scripts/tool-objects.sh's output directory: link the third-party tools into synthgui and synthcli")
+if(SYNTHGUI_STATIC_TOOLS)
+    set(tool_targets synthcli)
+    if(SYNTHGUI_GUI)
+        list(APPEND tool_targets synthgui)
+    endif()
     # A tool runs on synthgui's main thread, so with synthgui's stack: on Windows the executable's header sets it, 2 MB
     # from MinGW's linker, where Verilator's recursion on a design ran out (it has 8 MB on Linux and macOS). 256 MB is
     # reserved address space only; pages are committed as the stack grows.
     if(MINGW)
-        target_link_options(synthgui PRIVATE "-Wl,--stack,268435456")
+        foreach(tt ${tool_targets})
+            target_link_options(${tt} PRIVATE "-Wl,--stack,268435456")
+        endforeach()
     endif()
     set(embedded_libs)
     foreach(t verilator nextpnr sta openfpgaloader xc7frames2bit tileverilog lvs_equiv)
@@ -66,14 +73,20 @@ if(SYNTHGUI_STATIC_TOOLS AND SYNTHGUI_GUI)
         set(arc "${SYNTHGUI_STATIC_TOOLS}/${t}.a")
         if(EXISTS "${arc}")
             # Windows: the tool's objects, renamed, linked whole as its own build links them (tool-objects.sh)
-            target_link_libraries(synthgui PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${arc}>")
+            foreach(tt ${tool_targets})
+                target_link_libraries(${tt} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${arc}>")
+            endforeach()
             set(obj "${arc}")
         elseif(EXISTS "${obj}")
-            target_sources(synthgui PRIVATE "${obj}")
+            foreach(tt ${tool_targets})
+                target_sources(${tt} PRIVATE "${obj}")
+            endforeach()
             set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
         endif()
         if(EXISTS "${obj}")
-            target_compile_definitions(synthgui PRIVATE "SYNTHGUI_TOOL_${t}")
+            foreach(tt ${tool_targets})
+                target_compile_definitions(${tt} PRIVATE "SYNTHGUI_TOOL_${t}")
+            endforeach()
             file(STRINGS "${SYNTHGUI_STATIC_TOOLS}/${t}.libs" libs)
             foreach(lib ${libs})
                 # a renamed library in the tools' directory (Windows), else as the tool's link named it
@@ -82,7 +95,8 @@ if(SYNTHGUI_STATIC_TOOLS AND SYNTHGUI_GUI)
                 endif()
                 list(APPEND embedded_libs "${lib}")
             endforeach()
-            message(STATUS "synthgui: ${t} linked in (${obj})")
+            string(REPLACE ";" " and " names "${tool_targets}")
+            message(STATUS "${names}: ${t} linked in (${obj})")
             # nextpnr finds its chip databases in share/ beside its executable or the directory above, now synthgui's:
             # in a build tree that is build/share, linked to the share/ of the nextpnr build beside the objects
             # (build-deps/nextpnr/share). A package has share/ beside bin/ instead.
@@ -96,7 +110,9 @@ if(SYNTHGUI_STATIC_TOOLS AND SYNTHGUI_GUI)
     list(REVERSE embedded_libs)
     list(REMOVE_DUPLICATES embedded_libs)
     list(REVERSE embedded_libs)
-    target_link_libraries(synthgui PRIVATE ${embedded_libs})
+    foreach(tt ${tool_targets})
+        target_link_libraries(${tt} PRIVATE ${embedded_libs})
+    endforeach()
 endif()
 # Windows: Qt, its plugins and every other DLL the build loads beside the programs, so they also start from File
 # Explorer (MSYS2's and the Qt kit's DLLs are not on the system PATH). SYNTHGUI_DEPLOY=OFF to skip.
